@@ -159,6 +159,8 @@ class ShSlopec(Slopec):
         self._int_pixels_weight = None
         # Weights for the slope computation, see set_xy_weights()
         self._weights = None
+        # Centre (x, y) of the WCoG Gaussian, in pixels from the subaperture centre
+        self.weights_center = (0.0, 0.0)
 
         self.set_xy_weights()
         self.outputs['out_subapdata'] = self.subapdata
@@ -197,7 +199,8 @@ class ShSlopec(Slopec):
     def set_xy_weights(self):
         if self.subapdata:
             out = self.computeXYweights(self.subapdata.np_sub, self.exp_weight, self.weighted_pix_rad,
-                                          self.quadcell_mode, self.windowing)
+                                          self.quadcell_mode, self.windowing,
+                                          center=self.weights_center)
             # Updated in place after the first call (from prepare_trigger() with
             # vecWeiPixRadT): a new array would fail the check of the arrays of
             # the accelerated object
@@ -216,7 +219,8 @@ class ShSlopec(Slopec):
             else:
                 self._weights[:] = weights
 
-    def computeXYweights(self, np_sub, exp_weight, weightedPixRad, quadcell_mode=False, windowing=False):
+    def computeXYweights(self, np_sub, exp_weight, weightedPixRad, quadcell_mode=False, windowing=False,
+                         center=(0.0, 0.0)):
         """
         Compute XY weights for SH slope computation.
 
@@ -226,6 +230,9 @@ class ShSlopec(Slopec):
         weightedPixRad (float): Radius for weighted pixels.
         quadcell_mode (bool): Whether to use quadcell mode.
         windowing (bool): Whether to apply windowing.
+        center (tuple): Centre (x, y) of the WCoG Gaussian, in pixels from the
+            subaperture centre (x = column, y = row). Only for the Gaussian
+            (weightedPixRad > 0 and no windowing).
         """
         # Generate x, y coordinates
         x, y = make_xy(np_sub, 1.0, xp=np, dtype=self.dtype)
@@ -252,7 +259,7 @@ class ShSlopec(Slopec):
                 mask_weighted = make_mask(np_sub, diaratio=(2.0 * weightedPixRad / np_sub), xp=np)
             else:
                 # Weighted Center of Gravity (WCoG)
-                mask_weighted = self.psf_gaussian(np_sub, [2*weightedPixRad, 2*weightedPixRad])
+                mask_weighted = self.psf_gaussian(np_sub, [2*weightedPixRad, 2*weightedPixRad], center=center)
                 mask_weighted /= np.max(mask_weighted)
 
             mask_weighted[mask_weighted < 1e-6] = 0.0
@@ -406,20 +413,21 @@ class ShSlopec(Slopec):
         self.xp.sum(flux_per_subaperture_vector, keepdims=True, out=self.total_counts.value)
         self.xp.mean(flux_per_subaperture_vector, keepdims=True, out=self.subap_counts.value)
 
-    def psf_gaussian(self, np_sub, fwhm):
+    def psf_gaussian(self, np_sub, fwhm, center=(0.0, 0.0)):
         """Generates a 2D Gaussian PSF.
 
         Args:
             np_sub (int): Number of sub-apertures (pixels) in one dimension.
             fwhm (list): Full width at half maximum (FWHM) in pixels for x and y directions.
+            center (tuple): Centre (x, y) in pixels from the array centre.
 
         Returns:
             np.ndarray: 2D array representing the Gaussian PSF.
         """
         cntrd = (np_sub - 1) / 2.0
 
-        x = np.arange(np_sub) - cntrd  # from -(np_sub-1)/2 to +(np_sub-1)/2
-        y = np.arange(np_sub) - cntrd
+        x = np.arange(np_sub) - cntrd - center[0]  # from -(np_sub-1)/2 to +(np_sub-1)/2
+        y = np.arange(np_sub) - cntrd - center[1]
 
         st_dev_x = fwhm[0] / (2.0 * np.sqrt(2.0 * np.log(2.0)))
         st_dev_y = fwhm[1] / (2.0 * np.sqrt(2.0 * np.log(2.0)))
@@ -427,7 +435,7 @@ class ShSlopec(Slopec):
         gaussian_x = np.exp(-0.5 * (x / st_dev_x)**2)
         gaussian_y = np.exp(-0.5 * (y / st_dev_y)**2)
 
-        gaussian = np.outer(gaussian_x, gaussian_y)
+        gaussian = np.outer(gaussian_y, gaussian_x)  # axis 0 = y (rows), axis 1 = x (columns)
         return gaussian
 
     def post_trigger(self):
