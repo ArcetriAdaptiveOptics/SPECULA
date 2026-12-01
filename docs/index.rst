@@ -22,6 +22,7 @@ Getting Started
    Installation <installation>
    Simulation basics <simulation_basics>
    Simulation parameters <simulation_parameters>
+   Loop delay <loop_delay>
    Running simulations <running_simulations>
    Profiling and timing <profiling>
    Displays <simul_displays>

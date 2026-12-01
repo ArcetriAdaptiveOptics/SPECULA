@@ -59,6 +59,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### Other
 
+- Documentation: new page "Loop delay" (delay to add = total delay − integration time; `delay: 1` is a 2-frame loop also in multi-rate; the #931 `DelayLine` example was wrong), with tests of the stability limits (#PR)
 - Fixed `params.yml` saved by `DataStore` with `input_list`, which could not be rerun (#933)
 - Fixed out of memory in the upload of FITS files to the GPU when the free memory is cached by the default cupy pool (#936)
 - SPRINT: coherent demodulation of the probe signal, linear in the slopes (#929)

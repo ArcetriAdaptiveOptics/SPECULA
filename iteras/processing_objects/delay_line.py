@@ -27,9 +27,11 @@ class DelayLine(BaseProcessingObj):
     when delay_s is not a multiple of the time step).
 
     Typical use: between a filter (with ``delay: 0``) and a DM, to set the
-    latency of a loop in seconds. The ``:-1`` connection of the DM output
-    adds one time step: from the end of a sensor frame to the DM update the
-    lag is delay_s + one time step.
+    delay of a loop in seconds. The simulation already includes as many time
+    steps as the integration time of the sensor (half of the integration, the
+    ``:-1`` and half of the DM command hold), so delay_s = total delay of the
+    loop minus the integration time: one sensor frame for a 2-frame loop.
+    Other values make the DM change in the middle of an exposure.
     """
     def __init__(self,
                  simul_params: SimParams,
