@@ -3,7 +3,6 @@ from specula.base_value import BaseValue
 from specula.connections import InputValue
 from specula.data_objects.slopes import Slopes
 from specula.data_objects.subap_data import SubapData
-from specula.lib.make_xy import make_xy
 
 from specula.processing_objects.sh_slopec import ShSlopec
 
@@ -38,8 +37,6 @@ class ShSlopecMovable(ShSlopec):
                  interleave: bool = False,
                  target_device_idx: int = None,
                  precision: int = None):
-        # Set before super().__init__(), which calls set_xy_weights()
-        self._w_applied = (0.0, 0.0)
         super().__init__(subapdata=subapdata, sn=sn, thr_value=thr_value, exp_weight=exp_weight,
                          filtmat=filtmat, weightedPixRad=weightedPixRad, windowing=windowing,
                          weight_int_pixel_dt=weight_int_pixel_dt, window_int_pixel=window_int_pixel,
@@ -60,33 +57,6 @@ class ShSlopecMovable(ShSlopec):
         result['in_window'] = InputDesc(BaseValue, 'Window centre [wx, wy] in px and hold flag (0 = free, nonzero = hold)')
         return result
 
-    def set_xy_weights(self):
-        if self._w_applied == (0.0, 0.0):
-            super().set_xy_weights()
-        else:
-            self._shift_weights(*self._w_applied)
-
-    def _shift_weights(self, wx, wy):
-        """Recompute mask and coordinate weights for a window centred on (wx, wy) px."""
-        import numpy as np
-        if self.weighted_pix_rad == 0:                 # radius 0 from vecWeiPixRadT: no weighting, keep the base weights
-            return
-        n = self.subapdata.np_sub
-        x, y = make_xy(n, 1.0, xp=np, dtype=self.dtype)
-        c = (n - 1) / 2.0
-        sigma = 2.0 * self.weighted_pix_rad / (2.0 * np.sqrt(2.0 * np.log(2.0)))
-        cols = np.exp(-0.5 * ((np.arange(n) - c - wx) / sigma) ** 2)
-        rows = np.exp(-0.5 * ((np.arange(n) - c - wy) / sigma) ** 2)
-        mask = np.outer(rows, cols)                   # axis 0 = y (rows), axis 1 = x (columns)
-        mask /= np.max(mask)
-        mask[mask < 1e-6] = 0.0
-        # In place, as ShSlopec.set_xy_weights() does
-        self.mask_weighted[:] = self.to_xp(mask, dtype=self.dtype)
-        self.xweights[:] = self.to_xp(x * mask, dtype=self.dtype)
-        self.yweights[:] = self.to_xp(y * mask, dtype=self.dtype)
-        # ShSlopec computes the slopes from this combined (denominator, x, y) array
-        self._weights[:] = self.xp.vstack([self.mask_weighted.ravel(), self.xweights.ravel(), self.yweights.ravel()])
-
     def compute_slopes(self):
         win = self.local_inputs.get('in_window')
         if win is not None:
@@ -96,8 +66,8 @@ class ShSlopecMovable(ShSlopec):
         else:
             wx = wy = 0.0
             self._hold = False
-        if (wx, wy) != self._w_applied:
-            self._w_applied = (wx, wy)
+        if (wx, wy) != self.weights_center:
+            self.weights_center = (wx, wy)
             self.set_xy_weights()
         self._w[:] = self.xp.asarray([wx, wy], dtype=self.dtype)
         super().compute_slopes()
