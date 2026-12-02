@@ -62,6 +62,7 @@ Entries are short; the PR linked to each one has the details.
 - Documentation: new page "Loop delay": how to set the delay of a loop, also in multi-rate (delay to add = total delay − sensor integration time); filter `delay` counted in filter triggers, `:-1` one time step; with tests of the delay units and of the stability limits (#930, #938)
 - Fixed `params.yml` saved by `DataStore` with `input_list`, which could not be rerun (#933)
 - Fixed out of memory in the upload of FITS files to the GPU when the free memory is cached by the default cupy pool (#936)
+- Fixed `make_modal_base_from_ifs_fft` on GPU with badly conditioned influence functions in single precision: the pseudo-inverse now cuts the small singular values as on CPU (scipy default), the commands of the modes were amplified by orders of magnitude on GPU only (#939)
 - SPRINT: coherent demodulation of the probe signal, linear in the slopes (#929)
 - Documentation: the ELT segmented DM tutorial builds the M4 basis with `zern_modes=5`, so that modes 3-4 are the astigmatisms (#928)
 - Fixed `ShSlopec` `vecWeiPixRadT` given as a list, e.g. from YAML (#924)

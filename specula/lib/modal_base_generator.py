@@ -308,8 +308,18 @@ def make_modal_base_from_ifs_fft(pupil_mask, diameter, influence_functions, r0, 
         Singular values of the covariance matrices
     """
 
-    if xp == specula.cp:
-        from cupy.linalg import svd, pinv
+    if xp == specula.cp:  # pragma: gpu
+        from cupy.linalg import svd
+        from cupy.linalg import pinv as cupy_pinv
+
+        def pinv(a):
+            # Same cut of the small singular values as scipy.linalg.pinv on CPU
+            # (max(M, N) * eps relative to the largest one): with the cupy default
+            # (1e-15), in single precision, badly conditioned IFs (e.g. actuators
+            # under the spiders) got commands amplified by orders of magnitude
+            # on GPU only. The cut depends on dtype: it is CPU/GPU parity, not a
+            # physical threshold
+            return cupy_pinv(a, rcond=float(max(a.shape) * xp.finfo(a.dtype).eps))
     else:
         from scipy.linalg import svd, pinv
 

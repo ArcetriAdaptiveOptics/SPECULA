@@ -328,3 +328,35 @@ class TestModalBasisFiltModes(unittest.TestCase):
         # A 1-D empty array is a wrong shape too, not "no filt_modes"
         with self.assertRaises(ValueError):
             self._make(xp, dtype, ifs, mask, 0, xp.zeros(0, dtype=dtype))
+
+
+class TestModalBasisWeakActuator(unittest.TestCase):
+    """Badly conditioned IFs: one actuator is barely seen by the pupil (its IF is
+    scaled by 1e-6). In single precision the pseudo-inverse of the IFs (commands of
+    the Zernike modes and of piston) cuts its singular value on GPU as on CPU (scipy
+    default, max(M, N) * eps): without the cut the commands of unit-rms modes reach
+    ~1e7 on the weak actuator."""
+
+    @cpu_and_gpu
+    def test_commands_bounded_with_weak_actuator(self, target_device_idx, xp):
+        dtype = xp.float32
+        ifs, mask, _, _ = compute_zonal_ifunc(
+            dim=64, n_act=10, circ_geom=True, angle_offset=0,
+            do_mech_coupling=False, coupling_coeffs=[0.31, 0.05],
+            do_slaving=True, slaving_thr=0.1, obsratio=0.1, diaratio=1.0,
+            mask=None, xp=xp, dtype=dtype)
+        ifs[0] *= 1e-6
+        for zern_modes in (0, 5):
+            kl_basis, m2c, _ = make_modal_base_from_ifs_fft(
+                pupil_mask=mask, diameter=8.0, influence_functions=ifs,
+                r0=0.2, L0=25.0, zern_modes=zern_modes, oversampling=2,
+                if_max_condition_number=1e4, xp=xp, dtype=dtype)
+            # Unit-rms modes on IFs with unit peak: commands of order 1
+            self.assertLess(float(xp.max(xp.abs(m2c))), 100)
+            if zern_modes > 0:
+                # Removed modes projected on the IF span: m2c still gives the basis
+                # (with zern_modes=0 and a weak actuator the piston command does not,
+                # on CPU too: a separate issue)
+                rec = (ifs.T @ m2c).T
+                peak = float(xp.max(xp.abs(kl_basis)))
+                self.assertLess(float(xp.max(xp.abs(rec - kl_basis))) / peak, 1e-5)
