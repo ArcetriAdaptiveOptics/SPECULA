@@ -308,7 +308,7 @@ def make_modal_base_from_ifs_fft(pupil_mask, diameter, influence_functions, r0, 
         Singular values of the covariance matrices
     """
 
-    if xp == specula.cp:
+    if xp == specula.cp:  # pragma: gpu
         from cupy.linalg import svd
         from cupy.linalg import pinv as cupy_pinv
 
@@ -319,7 +319,7 @@ def make_modal_base_from_ifs_fft(pupil_mask, diameter, influence_functions, r0, 
             # under the spiders) got commands amplified by orders of magnitude
             # on GPU only. The cut depends on dtype: it is CPU/GPU parity, not a
             # physical threshold
-            return cupy_pinv(a, rcond=max(a.shape) * xp.finfo(a.dtype).eps)
+            return cupy_pinv(a, rcond=float(max(a.shape) * xp.finfo(a.dtype).eps))
     else:
         from scipy.linalg import svd, pinv
 
