@@ -1,3 +1,11 @@
+"""
+Units of the Integrator ``delay`` in a closed loop without optics.
+
+The lags below are measured between time stamps: the sensor output is time-stamped at the
+LAST step of the exposure, and the ':-1' feedback adds one step. They are not the total
+delay of the loop: with a frame-refreshed sensor of N steps, Integrator delay d adds d frames
+(a (d+1)-frame loop, see docs/loop_delay.rst) and gives a lag of d*N + 1 steps.
+"""
 import os
 import shutil
 import tempfile
@@ -81,11 +89,14 @@ class TestLoopDelayUnits(unittest.TestCase):
         self.assertEqual(self._run(1, 2, True)[0], 3)
 
     def test_n4_d1_frame_refresh(self):
-        """Delay counted in sensor frames (CCD-like): 1 frame + 1 step = 5 steps = 1.25 frames."""
+        """Delay counted in sensor frames (CCD-like). The measurement is time-stamped at the
+        last step of the exposure, so 5 steps (1 frame + 1 step) is the lag between time
+        stamps. Delay 1 adds 1 frame: a 2-frame loop."""
         self.assertEqual(self._run(4, 1, True)[0], 5)
 
     def test_n4_d2_frame_refresh(self):
-        """Delay counted in sensor frames: 2 frames + 1 step = 9 steps."""
+        """Delay counted in sensor frames: 9 steps (2 frames + 1 step) between time stamps,
+        delay 2 adds 2 frames: a 3-frame loop."""
         self.assertEqual(self._run(4, 2, True)[0], 9)
 
     def test_n4_d1_step_refresh(self):

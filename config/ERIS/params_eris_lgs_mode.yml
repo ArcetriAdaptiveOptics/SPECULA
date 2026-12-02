@@ -199,7 +199,7 @@ modalrec_lo:
 
 integrator_truth:
   class:        'Integrator'
-  delay:             2                      # explicit temporal delay in time steps; additional to the 1-step feedback lag from dm.out_layer:-1
+  delay:             2                      # in LO frames (filter triggers; detector_lo dt = 2 time steps), see docs/loop_delay.rst
   int_gain:          [0.0, 0.004]
   n_modes:           [2,8]
   inputs:
@@ -238,7 +238,7 @@ slicer_lgs:
 
 integrator_lo:
   class:        'Integrator'
-  delay:             2                      # explicit temporal delay in time steps; additional to the 1-step feedback lag from dm.out_layer:-1
+  delay:             2                      # in LO frames (filter triggers; detector_lo dt = 2 time steps), see docs/loop_delay.rst
   int_gain:          [0.4]
   n_modes:           [2]
   inputs:

@@ -4,7 +4,8 @@ Tests of DelayLine, the pure time delay of a value.
 Expected physics
 ----------------
 Closed loop without optics (step -> residual -> sensor of N steps -> Integrator(gain 1,
-delay 0) -> DelayLine(tau) -> ':-1' feedback). The lag from the first sensor output that
+delay 0) -> DelayLine(tau) -> ':-1' feedback). The lag between time stamps (sensor output
+time-stamped at the last step of the exposure) from the first sensor output that
 sees the step to the first change of the residual is
 
     lag = tau + 1 time step      (the ':-1' adds one step)
@@ -116,8 +117,10 @@ class TestDelayLineLoop(unittest.TestCase):
             with self.subTest(n_frame=n_frame, tau=tau):
                 self.assertEqual(self._run(n_frame, tau)[0], expected)
 
-    def test_n4_tau7_is_two_frames(self):
-        """N=4, tau=7 steps: lag 8 steps = exactly 2 frames."""
+    def test_n4_tau7_lag_8_steps(self):
+        """N=4, tau=7 steps: 8 steps between time stamps. 7 steps is not a multiple of the
+        frame: the DM changes on the last step of an exposure, so this is not a 2-frame loop
+        (that needs tau = 4 steps, see docs/loop_delay.rst)."""
         self.assertEqual(self._run(4, 7)[0], 2 * 4)
 
     def test_n1_tau1_same_as_integrator_delay_1(self):
