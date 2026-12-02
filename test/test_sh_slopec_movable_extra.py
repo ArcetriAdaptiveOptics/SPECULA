@@ -172,7 +172,7 @@ class TestShSlopecMovableExtra(unittest.TestCase):
         got = rig.step(frame, None)
         ref = fresh(target_device_idx, xp, frame, None, cls=ShSlopec)
         np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-9)
-        self.assertEqual(rig.slopec._w_applied, (0.0, 0.0))
+        self.assertEqual(rig.slopec.weights_center, (0.0, 0.0))
         self.assertFalse(rig.slopec._hold)
 
     def test_two_instances_do_not_share_window_state(self):
@@ -181,8 +181,8 @@ class TestShSlopecMovableExtra(unittest.TestCase):
         ra = a.step(frame, [5.0, 5.0, 0.0])
         b.step(frame, [-5.0, -5.0, 0.0])
         np.testing.assert_array_equal(a.step(frame, [5.0, 5.0, 0.0]), ra)
-        self.assertEqual(a.slopec._w_applied, (5.0, 5.0))
-        self.assertEqual(b.slopec._w_applied, (-5.0, -5.0))
+        self.assertEqual(a.slopec.weights_center, (5.0, 5.0))
+        self.assertEqual(b.slopec.weights_center, (-5.0, -5.0))
 
     # ---- hold flag ----
 
@@ -221,7 +221,7 @@ class TestShSlopecMovableExtra(unittest.TestCase):
         rig = Rig(target_device_idx, xp)
         sx, sy = rig.step(frame, [6.0, 0.0, 1.0])
         self.assertEqual((float(sx[0]), float(sy[0])), (0.0, 0.0))
-        self.assertEqual(rig.slopec._w_applied, (6.0, 0.0))
+        self.assertEqual(rig.slopec.weights_center, (6.0, 0.0))
         got = rig.step(frame, [6.0, 0.0, 0.0])
         ref = fresh(target_device_idx, xp, frame, [6.0, 0.0, 0.0])
         np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-9)
@@ -287,9 +287,9 @@ class TestShSlopecMovableExtra(unittest.TestCase):
         np.testing.assert_allclose(got, ref, rtol=1e-6, atol=1e-9)
 
     def test_vec_wei_pix_rad_t_zero_radius_with_moved_window(self):
-        """BUG (sh_slopec_movable.py:55-58): a radius of 0 from vecWeiPixRadT (accepted by ShSlopec
-        as 'no weighting') makes sigma = 0 in _shift_weights -> NaN mask and NaN slopes. The
-        constructor only rejects weightedPixRad == 0, not a later 0 from the time table."""
+        """A radius of 0 from vecWeiPixRadT (accepted by ShSlopec as 'no weighting') with a moved
+        window must not give sigma = 0 -> NaN mask and NaN slopes. The constructor only rejects
+        weightedPixRad == 0, not a later 0 from the time table."""
         vec = np.asarray([[2.0, 0.0], [0.0, 1.0]])
         frame = gaussian_spot(NP_SUB, 5.0, 3.0)
         rig = Rig(-1, np, radius=2.0, vecWeiPixRadT=vec)
