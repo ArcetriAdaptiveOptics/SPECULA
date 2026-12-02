@@ -31,7 +31,8 @@ class DelayLine(BaseProcessingObj):
     steps as the integration time of the sensor (half of the integration, the
     ``:-1`` and half of the DM command hold), so delay_s = total delay of the
     loop minus the integration time: one sensor frame for a 2-frame loop.
-    Other values make the DM change in the middle of an exposure.
+    Values that are not a multiple of the integration time make the DM change
+    in the middle of an exposure.
     """
     def __init__(self,
                  simul_params: SimParams,

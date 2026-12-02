@@ -11,10 +11,13 @@ The ':-1' feedback makes a DM update effective one step later. Hence:
     z^-(d+1), whatever N.
   - Integrator ``delay: 0`` + DelayLine(delay_s): delay_s is the delay to add, i.e. the
     total delay of the loop minus the integration time (see docs/loop_delay.rst).
-    delay_s = (n-1) frames gives z^-n, so it is equivalent to Integrator ``delay: n-1``. delay_s = 7 steps with N = 4 makes the DM change on the LAST step of
-    an exposure, so the exposure k+2 sees 0.25 of the new command and exposure k+3 the
+    delay_s = (n-1) frames gives z^-n, so it is equivalent to Integrator ``delay: n-1``.
+    delay_s = 7 steps with N = 4 makes the DM change on the LAST step of an exposure, so the exposure k+2 sees 0.25 of the new command and exposure k+3 the
     rest: z^-2 (0.25 + 0.75 z^-1), NOT a 2-frame loop although the lag between time
     stamps is 8 steps = 2 frames.
+  - Sensor refreshed at every step (update_time_on_dt=False: zero between the ends of the
+    exposures): the Integrator is triggered at every step and its delay is in steps;
+    ``delay: N`` gives the same loop as ``delay: 1`` with a frame-refreshed sensor.
 
 Integrator out[k] = out[k-1] + g*in[k], i.e. C(z) = g z/(z-1), unit sensor response.
 Analytic stability limits (loop gain g below which the loop is stable):
@@ -63,7 +66,8 @@ class TestLoopLatencyFrameModel(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
-    def _run(self, n_frame, int_delay=0, tau_steps=None, gain=0.5, total_time=TOTAL_TIME):
+    def _run(self, n_frame, int_delay=0, tau_steps=None, gain=0.5, total_time=TOTAL_TIME,
+             frame_refresh=True):
         """Closed loop. tau_steps=None: no DelayLine. Return (t_res, res, t_meas)."""
         feedback = 'control.out_comm:-1' if tau_steps is None else 'latency.out_value:-1'
         params = {
@@ -74,7 +78,7 @@ class TestLoopLatencyFrameModel(unittest.TestCase):
             'residual': {'class': 'BaseOperation', 'sub': True,
                          'inputs': {'in_value1': 'step.output', 'in_value2': feedback}},
             'sensor': {'class': 'WindowedIntegration', 'simul_params_ref': 'main', 'n_elem': 1,
-                       'dt': n_frame * TIME_STEP, 'update_time_on_dt': True,
+                       'dt': n_frame * TIME_STEP, 'update_time_on_dt': frame_refresh,
                        'inputs': {'input': 'residual.out_value'}},
             'control': {'class': 'Integrator', 'int_gain': [gain], 'delay': int_delay,
                         'inputs': {'delta_comm': 'sensor.output'}},
@@ -113,6 +117,14 @@ class TestLoopLatencyFrameModel(unittest.TestCase):
                 _, res_dl, _ = self._run(4, int_delay=0, tau_steps=4 * d, gain=0.5)
                 self.assertGreater(np.max(np.abs(res_int - 1.0)), 0.1)  # the loop acts
                 np.testing.assert_allclose(res_dl, res_int, atol=1e-12)
+
+    def test_step_refresh_delay_in_steps(self):
+        """N=4, sensor refreshed at every step: Integrator delay 4 (steps) == delay 1 with a
+        frame-refreshed sensor."""
+        _, res_frame, _ = self._run(4, int_delay=1, gain=0.5)
+        _, res_step, _ = self._run(4, int_delay=4, gain=0.5, frame_refresh=False)
+        self.assertGreater(np.max(np.abs(res_frame - 1.0)), 0.1)  # the loop acts
+        np.testing.assert_allclose(res_step, res_frame, atol=1e-12)
 
     # ---- frame boundaries ---------------------------------------------------------
 
@@ -160,6 +172,11 @@ class TestLoopLatencyFrameModel(unittest.TestCase):
         self.assertLess(self._ratio(4, 0.62, tau_steps=7), 0.1)
         self.assertGreater(self._ratio(4, 0.82, tau_steps=7), 10)
         self.assertGreater(self._ratio(4, 0.9, tau_steps=7), 10)
+
+    def test_delay_line_11_steps_limit_0p489(self):
+        """z^-3 (0.25 + 0.75 z^-1) limit g = 0.489 (3-frame loop with the same mistake)."""
+        self.assertLess(self._ratio(4, 0.40, tau_steps=11), 0.1)
+        self.assertGreater(self._ratio(4, 0.60, tau_steps=11), 10)
 
     def test_single_rate_integrator_delay_1(self):
         """N=1: same z^-2 limit g = 1 as N=4."""

@@ -4,6 +4,8 @@ Loop delay
 This page explains how to set the delay of a closed loop, from the wavefront sensor to the DM. The rule is the
 same for single-rate simulations, where the sensor integration time equals the simulation time step
 (``main.time_step``), and for multi-rate simulations, where the sensor integrates over several time steps.
+It assumes a sensor that refreshes its output once per exposure, as the ``CCD`` or ``WindowedIntegration`` with
+``update_time_on_dt: True``; for sensors that refresh their output at every time step, see the last section.
 
 What the simulation already includes
 ------------------------------------
@@ -28,12 +30,13 @@ The rule
 2. The simulation already includes as many time steps as the integration time.
 3. The delay to add is the total delay minus the integration time. Add it:
 
-   - with the *delay* parameter of the filter, which is counted in sensor frames (it must be an integer when the
-     sensor integrates over several time steps), or
-   - with the filter at ``delay: 0`` followed by a ``DelayLine``, whose *delay_s* is the delay to add in seconds.
+   - with the *delay* parameter of the filter, which is counted in sensor frames, or
+   - with a ``DelayLine`` after the filter, whose *delay_s* is in seconds, or
+   - with both: an integer filter *delay* for the whole frames and a ``DelayLine`` for the rest.
 
-   If the delay to add is not a multiple of the integration time, only a ``DelayLine`` can add it, and the DM then
-   changes in the middle of an exposure.
+   In a single-rate loop the filter *delay* can be fractional (see `Fractional filter delays`_). In a multi-rate
+   loop it must be an integer: a delay to add that is not a multiple of the integration time needs a
+   ``DelayLine``, and the DM then changes in the middle of an exposure.
 
 Examples
 --------
@@ -115,8 +118,22 @@ A ``DelayLine`` is triggered at every time step, and each input value becomes ac
 time, whatever the rate of the input. When this time falls inside a time step, the output of that time step is the
 mean over the time step of the previous and of the new value, as for a fractional filter delay in a single-rate
 loop. Its output is refreshed only when it changes, so the objects that follow it (e.g. the DM) are triggered at
-the rate of the input.
+the rate of the input (twice per input value when *delay_s* is not a multiple of the time step).
+
+Sensors that refresh their output at every time step
+----------------------------------------------------
+
+A sensor can also refresh its output at every time step, between the ends of the exposures: for example
+``WindowedIntegration`` with ``update_time_on_dt: False``, its default, which outputs zero between the ends of the
+exposures. The filter is then triggered at every time step, and its *delay* is counted in time steps, not in
+sensor frames. The rule above still holds, with the delay to add in time steps: a 2-frame loop with an
+integration time of 4 time steps needs ``delay: 4``. Note that the filter also runs at the time-step rate: an
+integrator is not affected by the zeros between the exposures, but other filters (e.g. an IIR filter designed at
+the frame rate) are.
+
+Tests
+-----
 
 The tests ``test/test_loop_latency_frame_model.py`` check the rule: the filter and the ``DelayLine`` versions give
 the same loop, and the stability limits of an integrator are the expected ones (1.0 for a 2-frame loop, 0.62 for a
-3-frame loop, 0.71 for the common mistake above).
+3-frame loop, 0.71 and 0.49 for the common mistake above with 2 and 3 frames).
