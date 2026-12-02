@@ -309,7 +309,15 @@ def make_modal_base_from_ifs_fft(pupil_mask, diameter, influence_functions, r0, 
     """
 
     if xp == specula.cp:
-        from cupy.linalg import svd, pinv
+        from cupy.linalg import svd
+        from cupy.linalg import pinv as cupy_pinv
+
+        def pinv(a):
+            # Same cut of the small singular values as scipy.linalg.pinv on CPU
+            # (max(M, N) * eps relative to the largest one): the cupy default
+            # (1e-15) keeps them, and badly conditioned IFs (e.g. actuators
+            # under the spiders) get commands amplified by orders of magnitude
+            return cupy_pinv(a, rcond=max(a.shape) * xp.finfo(a.dtype).eps)
     else:
         from scipy.linalg import svd, pinv
 
