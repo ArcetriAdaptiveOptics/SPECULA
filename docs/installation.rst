@@ -4,6 +4,7 @@ Installation
 ============
 
 SPECULA requires Python 3.10 or higher and we strongly recommend using conda for package management.
+Any conda distribution works (Anaconda, Miniconda or Miniforge): the ``conda`` commands below are the same.
 
 Prerequisites
 -------------
@@ -14,7 +15,7 @@ Prerequisites
    * CUDA-compatible GPU (optional, for acceleration)
 
 **Recommended Setup:**
-   * Anaconda or Miniconda
+   * Anaconda, Miniconda or Miniforge
    * 16GB+ RAM
    * 12GB+ GPU memory (if using GPU acceleration)
 
