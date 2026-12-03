@@ -59,6 +59,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### Other
 
+- Documentation: installation with any conda distribution (Anaconda, Miniconda or Miniforge) (#942)
 - Documentation: new page "Loop delay": how to set the delay of a loop, also in multi-rate (delay to add = total delay − sensor integration time); filter `delay` counted in filter triggers, `:-1` one time step; with tests of the delay units and of the stability limits (#930, #938)
 - Fixed `params.yml` saved by `DataStore` with `input_list`, which could not be rerun (#933)
 - Fixed out of memory in the upload of FITS files to the GPU when the free memory is cached by the default cupy pool (#936)
