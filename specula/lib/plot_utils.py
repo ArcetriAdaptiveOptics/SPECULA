@@ -138,6 +138,7 @@ def display_mcao_geom(diam, no_gs, gs_height, dm_height, gs_fov_diam_asec,
                       figsize=None, ax=None, display_sa_lines=False,
                       gs_uniform_color=False, gs_color='gold', gs_alpha=0.5,
                       gs_circles_filled=False,
+                      central_obstruction_ratio=None,
                       show_plot=True, verbose=False):
     """
     Display sub-aperture centers for an MCAO geometry.
@@ -165,6 +166,9 @@ def display_mcao_geom(diam, no_gs, gs_height, dm_height, gs_fov_diam_asec,
         gs_color (str, optional): Color used when ``gs_uniform_color`` is True.
         gs_alpha (float, optional): Alpha value for GS drawings (useful for overlap view).
         gs_circles_filled (bool, optional): If True, fill GS circles when no_subaps is None.
+        central_obstruction_ratio (float, optional): Ratio between the inner
+            and outer radii of each GS/LGS patch when ``no_subaps`` is None.
+            ``None`` or ``0.0`` preserves solid circles.
         show_plot (bool, optional): If True, display figure.
         verbose (bool, optional): If True, print derived geometric values.
 
@@ -183,6 +187,14 @@ def display_mcao_geom(diam, no_gs, gs_height, dm_height, gs_fov_diam_asec,
         rotations = np.asarray(rotations, dtype=float)
         if rotations.shape[0] != int(no_gs):
             raise ValueError('rotations must have length no_gs.')
+
+    if central_obstruction_ratio is not None:
+        if not np.isfinite(central_obstruction_ratio):
+            raise ValueError('central_obstruction_ratio must be finite.')
+        if not 0.0 <= central_obstruction_ratio < 1.0:
+            raise ValueError(
+                'central_obstruction_ratio must be >= 0 and < 1.'
+            )
 
     no_gs = int(no_gs)
 
@@ -340,18 +352,28 @@ def display_mcao_geom(diam, no_gs, gs_height, dm_height, gs_fov_diam_asec,
             ax.scatter(xr.ravel(), yr.ravel(), s=max(2.0, circle_size * 6.0),
                        color=colors[k], marker='o', alpha=gs_alpha, zorder=2)
         else:
-            ax.add_patch(
-                patches.Circle(
+            gs_radius = gs_patch_diam / 2.0
+
+            if central_obstruction_ratio is None or central_obstruction_ratio == 0.0:
+                gs_patch = patches.Circle(
                     (gs_centers[k, 0], gs_centers[k, 1]),
-                    radius=gs_patch_diam / 2.0,
-                    fill=bool(gs_circles_filled),
-                    facecolor=colors[k] if gs_circles_filled else 'none',
-                    edgecolor=colors[k],
-                    linewidth=1.2,
-                    alpha=gs_alpha,
-                    zorder=2,
+                    radius=gs_radius,
                 )
-            )
+            else:
+                gs_inner_radius = gs_radius * central_obstruction_ratio
+                gs_patch = patches.Annulus(
+                    (gs_centers[k, 0], gs_centers[k, 1]),
+                    r=gs_radius,
+                    width=gs_radius - gs_inner_radius,
+                )
+
+            gs_patch.set_fill(bool(gs_circles_filled))
+            gs_patch.set_facecolor(colors[k] if gs_circles_filled else 'none')
+            gs_patch.set_edgecolor(colors[k])
+            gs_patch.set_linewidth(1.2)
+            gs_patch.set_alpha(gs_alpha)
+            gs_patch.set_zorder(2)
+            ax.add_patch(gs_patch)
 
     ax.text(0.5, 0.97, f'h={round(dm_height)}m', transform=ax.transAxes,
             ha='center', va='top', color='black')

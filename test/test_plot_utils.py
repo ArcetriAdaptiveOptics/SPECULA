@@ -6,6 +6,7 @@ import pytest
 import numpy as np
 import matplotlib
 from matplotlib import colors as mcolors
+from matplotlib import patches as mpatches
 
 # Use non-interactive backend to prevent windows from popping up during tests
 matplotlib.use('Agg')
@@ -263,5 +264,61 @@ class TestPlotUtils(unittest.TestCase):
         expected_edge = mcolors.to_rgba('tab:blue', alpha=0.35)
         for p in gs_patches:
             self.assertEqual(tuple(np.round(p.get_edgecolor(), 6)), tuple(np.round(expected_edge, 6)))
+
+        matplotlib.pyplot.close('all')
+
+    def test_display_mcao_geom_central_obstruction_ratio(self):
+        """Test central_obstruction_ratio draws Annulus only for GS patches, not metapupil."""
+        no_gs = 3
+        ratio = 0.28
+        out = display_mcao_geom(
+            diam=8.0,
+            no_gs=no_gs,
+            gs_height=90000.0,
+            dm_height=10000.0,
+            gs_fov_diam_asec=30.0,
+            no_subaps=None,
+            gs_circles_filled=True,
+            central_obstruction_ratio=ratio,
+            show_plot=False,
+        )
+
+        self.assertEqual(len(out['axes'].patches), 1 + no_gs)
+        self.assertIsInstance(out['axes'].patches[0], mpatches.Circle)
+
+        expected_r = out['gs_patch_diam'] / 2.0
+        expected_width = expected_r * (1.0 - ratio)
+        for p in out['axes'].patches[1:]:
+            self.assertIsInstance(p, mpatches.Annulus)
+            self.assertAlmostEqual(p.width, expected_width)
+            self.assertAlmostEqual(p.a, expected_r)
+            self.assertAlmostEqual(p.b, expected_r)
+
+        # Zero obstruction ratio should fall back to solid circles
+        out_zero = display_mcao_geom(
+            diam=8.0,
+            no_gs=no_gs,
+            gs_height=90000.0,
+            dm_height=10000.0,
+            gs_fov_diam_asec=30.0,
+            no_subaps=None,
+            central_obstruction_ratio=0.0,
+            show_plot=False,
+        )
+        for p in out_zero['axes'].patches:
+            self.assertIsInstance(p, mpatches.Circle)
+
+        for bad_ratio in (-0.1, 1.0, np.nan):
+            with self.assertRaises(ValueError):
+                display_mcao_geom(
+                    diam=8.0,
+                    no_gs=no_gs,
+                    gs_height=90000.0,
+                    dm_height=10000.0,
+                    gs_fov_diam_asec=30.0,
+                    no_subaps=None,
+                    central_obstruction_ratio=bad_ratio,
+                    show_plot=False,
+                )
 
         matplotlib.pyplot.close('all')
