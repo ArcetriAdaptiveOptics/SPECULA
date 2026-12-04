@@ -4,17 +4,19 @@ Installation
 ============
 
 SPECULA requires Python 3.10 or higher and we strongly recommend using conda for package management.
+Any conda distribution works (Anaconda, Miniconda or Miniforge): the ``conda`` commands below are the same.
 
 Prerequisites
 -------------
 
 **System Requirements:**
-   * Python 3.10 or higher
+   * Python 3.10 or higher (tested on 3.10 to 3.14)
+   * Linux, macOS or Windows
    * Git (for repository cloning)
-   * CUDA-compatible GPU (optional, for acceleration)
+   * NVIDIA GPU with CUDA (optional, for acceleration; Linux or Windows only)
 
 **Recommended Setup:**
-   * Anaconda or Miniconda
+   * Anaconda, Miniconda or Miniforge
    * 16GB+ RAM
    * 12GB+ GPU memory (if using GPU acceleration)
 
@@ -76,7 +78,8 @@ packages previously installed by pip (e.g. numpy), which can leave the environme
 in an inconsistent state.
 
 **GPU Benefits:**
-   * 10-100× faster simulations
+   * Much faster simulations, especially for large systems (e.g. ELT-size pupils
+     and many sub-apertures)
 
 **Without GPU:**
    SPECULA will automatically fall back to CPU computation using NumPy. Performance will be slower but all functionality remains available.
@@ -113,23 +116,36 @@ Then install in development mode:
 
 This installs SPECULA in "editable" mode, allowing you to modify the code and see changes immediately.
 
-**Required Dependencies:**
-All required dependencies will be installed automatically, including:
+Both ways accept the optional extras described in `Optional Libraries`_, e.g.
+``pip install "specula[control]"`` or ``pip install -e ".[control]"``.
 
-* **numpy**: Numerical computing foundation
-* **scipy**: Scientific computing algorithms
-* **astropy**: Astronomical data handling and FITS I/O
-* **matplotlib**: Plotting and visualization
-* **flask**: Web framework for display server
-* **flask-socketio**: Real-time web communication
-* **python-socketio**: WebSocket client support
-* **scikit-image**: Image processing algorithms
-* **astro-seeing**: Sympy Expressions Evaluation Implemented oN the GPU
-* **symao**: A collection of Sympy expressions used in Adaptive Optics
-* **synim**: Synthetic image generation
+**Required Dependencies:**
+All required dependencies are installed automatically by pip. The main ones are:
+
+* **numpy**, **scipy**: numerical computing
+* **astropy**: FITS I/O
+* **h5py**: HDF5 data files
+* **matplotlib**: plotting
+* **flask-socketio**, **python-socketio**: web display server
+* **astro-seeing**, **symao**: symbolic expressions for Adaptive Optics, evaluated on the GPU
+* **synim**: synthetic interaction matrices
+
+The full list is in ``requirements.txt``.
 
 Optional Libraries
 ^^^^^^^^^^^^^^^^^^
+
+Some features need extra packages, which pip installs with these extras:
+
+* ``specula[control]``: transfer function tools (``control``)
+* ``specula[diagrams]``: block diagrams of the simulation (``orthogram``), see below
+  for the steps needed *before* this extra
+* ``specula[nn]``: neural network training and testing (``torch``)
+* ``specula[all]``: all of the above
+
+**MPI:** to split a simulation among several processes or nodes, install ``mpi4py``
+(``pip install mpi4py``, it needs an MPI library such as MPICH or Open MPI). See
+:ref:`running_with_mpi`.
 
 Block Diagram Generation
 """"""""""""""""""""""""
@@ -137,26 +153,26 @@ Block Diagram Generation
 * **pycairo**: Graphics library for rendering diagrams
 * **orthogram**: Automatic block diagram creation from SPECULA configurations
 
-To install these libraries, first install pkg-config and cairo with conda:
+orthogram requires exactly ``pycairo==1.21.0``. On Linux and macOS pip has no
+precompiled package of this version and must build it from source, so install it
+with conda first, together with pkg-config and cairo:
 
 .. code-block:: bash
 
    # Install dependencies for optional diagram tools
-   conda install -c conda-forge pkg-config cairo
+   conda install -c conda-forge pkg-config cairo pycairo=1.21.0
 
-To ensure that the correct version of pycairo is installed, use conda:
-
-.. code-block:: bash
-
-   # Install pycairo version 1.21.0
-   conda install -c conda-forge pycairo=1.21.0
-
-and then install orthogram with pip.
+and then install orthogram with pip:
 
 .. code-block:: bash
 
    # Install optional diagram tools
-   pip install orthogram
+   pip install orthogram        # or: pip install "specula[diagrams]"
+
+.. note::
+
+   conda-forge provides ``pycairo=1.21.0`` only up to Python 3.11. With a newer
+   Python, pip builds it from source (pkg-config and cairo above are needed).
 
 Transfer function system management
 """""""""""""""""""""""""""""""""""
@@ -166,7 +182,7 @@ Transfer function system management
 .. code-block:: bash
 
    # Install control library
-   pip install control
+   pip install control          # or: pip install "specula[control]"
 
 Environment Management
 ----------------------
@@ -184,18 +200,27 @@ Environment Management
    # Deactivate environment
    conda deactivate
    
-   # Update all packages
-   conda update --all
-   
    # Remove environment (if needed)
    conda env remove --name specula
 
+Do not use ``conda update --all`` in an environment where SPECULA and CuPy were
+installed with pip: conda may replace pip packages (e.g. numpy) and leave the
+environment inconsistent.
+
 **Updating SPECULA:**
+
+If installed from PyPI:
+
+.. code-block:: bash
+
+   pip install --upgrade specula
+
+If installed from source:
 
 .. code-block:: bash
 
    # Navigate to SPECULA directory
    cd SPECULA
-   
-   # Pull latest changes
+
+   # Pull latest changes (use "upstream" instead of "origin" if you work on a fork)
    git pull origin main
