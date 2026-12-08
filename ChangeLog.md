@@ -7,6 +7,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### New processing and data objects
 
+- `KalmanFilter` and `KalmanFilterData`: multi-sensor, multi-rate linear Kalman filter (optional bias / projection outputs; AR(2) closed-loop model helpers); `check_output_names` skips absent optional outputs
 - `GerchbergSaxton`: Gerchberg-Saxton phase retrieval, with the same inputs and outputs as `Lift` (#846)
 - `NonlinearModalrec` and `NonlinearResponseCalibrator`: modal reconstructor with a per-mode saturation correction from calibrated response curves (#862)
 - `Conv2dNetTrainer` and `Conv2dNetTester`: training and scoring of a CNN on 2D maps buffered during the simulation, with the new `Slopes2D`; needs torch (`pip install specula[nn]`) (#863)
