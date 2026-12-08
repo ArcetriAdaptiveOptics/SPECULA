@@ -68,4 +68,6 @@ CALIB_SUBDIRS = {
     'vibrations': 'vibrations/',
     'Layer': 'layers/',
     'projection': 'popt/',
+    'kalman_filter_data': 'filter/',
+    'KalmanFilterData': 'filter/',
 }
