@@ -107,6 +107,11 @@ class BaseFilter(BaseProcessingObj):
         Derived classes with other inputs override this method, and keep the delay
         buffer of prepare_trigger().
         """
+        self._read_delta_comm()
+        self._read_gain_mod()
+
+    def _read_delta_comm(self):
+        """Copy delta_comm into self.delta_comm (allocated at the first call)."""
         # Process delta_comm input. The inputs are copied into the same arrays at
         # each step: the CUDA graph of a accelerated object keeps using them
         delta_comm = self.local_inputs['delta_comm'].value
@@ -120,7 +125,8 @@ class BaseFilter(BaseProcessingObj):
             self.delta_comm = self.xp.empty(self._n_inputs, dtype=self.dtype)
         self.delta_comm[:] = delta_comm_array
 
-        # Process gain_mod input
+    def _read_gain_mod(self):
+        """Copy gain_mod into self._gain_mod, or set it to 1 if not connected."""
         if self._gain_mod is None:
             self._gain_mod = self.xp.ones(self._n_inputs, dtype=self.dtype)
         # A gain_mod without a value yet (e.g. connected with ":-1", before the first

@@ -619,11 +619,16 @@ class TestSsrFilterChecks(unittest.TestCase):
         with_command = SsrFilterData.from_phases(0.5 * I, np.ones((1, 2)), I, np.zeros((1, 2)),
                                                  sensor_inputs=[1], command_inputs=1,
                                                  target_device_idx=CPU)
-        for name, data in (('periodic', periodic), ('two sensors', two_sensors),
-                           ('command input', with_command)):
+        for name, data in (('two sensors', two_sensors), ('command input', with_command)):
             with self.subTest(name):
                 with self.assertRaises(ValueError):
                     self.make(data)
+        # A periodic model is supported, but needs the loop time step
+        from iteras.data_objects.sim_params import SimParams
+        with self.assertRaisesRegex(ValueError, 'simul_params'):
+            self.make(periodic)
+        filt = self.make(periodic, simul_params=SimParams(time_step=0.001, total_time=1.0))
+        self.assertEqual(len(filt._matvec_phases), 2)
 
     def test_output_uses_new_state_inherited(self):
         legacy = SsrFilterData.from_integrator([0.5], target_device_idx=CPU)
@@ -775,6 +780,199 @@ class TestMimoFilter(unittest.TestCase):
         iir = IirFilter(iir_data, target_device_idx=CPU, precision=0)
         ssr = self.make(SsrFilterData.from_integrator([gain, gain], target_device_idx=CPU))
         np.testing.assert_allclose(self.drive(ssr, inputs)[0], self.drive(iir, inputs)[0], atol=1e-14)
+
+
+class TestPeriodicTiming(unittest.TestCase):
+    """
+    Timed SsrFilter (periodic model or dt): one trigger at the end of each model step, strict
+    checks of the sensor refreshes against the schedule. Loop time step 1 ms.
+    """
+    G = 0.5
+
+    @staticmethod
+    def sim_params():
+        from iteras.data_objects.sim_params import SimParams
+        return SimParams(time_step=0.001, total_time=1.0)
+
+    def make(self, data, timed=True, **kwargs):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        if timed:
+            kwargs.setdefault('simul_params', self.sim_params())
+        return SsrFilter(data, target_device_idx=CPU, precision=0, **kwargs)
+
+    def half_rate_data(self, swapped=False):
+        """Integrator of gain g fed at every other loop step: B_t = [0, g] (or [g, 0] if swapped)."""
+        I, Z, G = np.eye(1), np.zeros((1, 1)), self.G * np.eye(1)
+        B = [G, Z] if swapped else [Z, G]
+        schedule = [[True], [False]] if swapped else [[False], [True]]
+        return SsrFilterData.from_phases(I, B, I, Z, output_uses_new_state=True,
+                                         sensor_schedule=schedule, target_device_idx=CPU)
+
+    @staticmethod
+    def drive(filt, frame_steps, n_steps, values=None, initial=np.nan, log=None):
+        """
+        Loop steps 0..n_steps-1 (t in time units of 1 ms steps). At each step in frame_steps the
+        input is refreshed with values[step] (default 1 + step). Returns one dict per step:
+        ran, out (out_comm), out_nd (out_comm_no_delay). The log is filled step by step, so that
+        after an exception its length is the step at which it was raised.
+        """
+        from iteras.base_value import BaseValue
+        log = [] if log is None else log
+        values = values or {}
+        size = filt.ssr_filter_data.n_inputs
+        inp = BaseValue(value=np.full(size, initial), target_device_idx=CPU)
+        filt.inputs['delta_comm'].set(inp)
+        filt.setup()
+        for step in range(n_steps):
+            t = filt.seconds_to_t(0.001 * step)
+            if step in frame_steps:
+                inp.value = np.atleast_1d(np.asarray(values.get(step, 1.0 + step), dtype=float)).copy()
+                inp.generation_time = t
+            ran = filt.check_ready(t)
+            if ran:
+                filt.trigger()
+                filt.post_trigger()
+            log.append(dict(ran=ran, out=np.array(filt.out_comm.value),
+                            out_nd=np.array(filt.out_comm_no_delay.value)))
+        return log
+
+    def test_half_rate_sensor_model_at_loop_rate(self):
+        filt = self.make(self.half_rate_data())
+        log = self.drive(filt, {1, 3, 5, 7}, 8)
+        self.assertTrue(all(entry['ran'] for entry in log))   # clock at phase 0, frame at phase 1
+        out = np.array([entry['out'][0] for entry in log])
+        self.assertTrue(np.all(np.isfinite(out)))             # the NaN before the first frame is not used
+        # g * cumulative sum of 2, 4, 6, 8, held at the steps without frame
+        np.testing.assert_allclose(out, [0, 1, 1, 3, 3, 6, 6, 10], atol=1e-14)
+
+    def test_frames_one_step_early_rejected(self):
+        log = []
+        with self.assertRaisesRegex(ValueError, 'sensor_schedule'):
+            self.drive(self.make(self.half_rate_data()), {0, 2, 4}, 6, log=log)
+        self.assertEqual(len(log), 0)    # at t = 0
+
+    def test_missing_frame_rejected(self):
+        log = []
+        with self.assertRaisesRegex(ValueError, 'sensor_schedule'):
+            self.drive(self.make(self.half_rate_data()), {1, 3, 7}, 8, log=log)
+        self.assertEqual(len(log), 5)    # at t = 5 ms
+
+    def test_swapped_schedule_rejected(self):
+        log = []
+        with self.assertRaisesRegex(ValueError, 'sensor_schedule'):
+            self.drive(self.make(self.half_rate_data(swapped=True)), {1, 3, 5}, 6, log=log)
+        self.assertEqual(len(log), 0)    # at t = 0: phase 0 expects a frame
+
+    def test_swapped_schedule_with_matching_frames_works(self):
+        log = self.drive(self.make(self.half_rate_data(swapped=True)), {0, 2, 4, 6}, 8)
+        out = np.array([entry['out'][0] for entry in log])
+        np.testing.assert_allclose(out, [0.5, 0.5, 2, 2, 4.5, 4.5, 8, 8], atol=1e-14)
+
+    def integrator_at_frame_rate(self, **kwargs):
+        data = SsrFilterData.from_integrator([self.G], target_device_idx=CPU)
+        return self.make(data, dt=0.002, **kwargs)
+
+    def test_model_at_frame_rate_runs_only_at_frames(self):
+        log = self.drive(self.integrator_at_frame_rate(), {1, 3, 5, 7}, 8)
+        self.assertEqual([e['ran'] for e in log], [False, True] * 4)
+        np.testing.assert_allclose([log[s]['out_nd'][0] for s in (1, 3, 5, 7)], [1, 3, 6, 10], atol=1e-14)
+
+    def test_model_at_frame_rate_delay_in_model_steps(self):
+        log = self.drive(self.integrator_at_frame_rate(delay=1), {1, 3, 5, 7}, 8)
+        np.testing.assert_allclose([log[s]['out'][0] for s in (1, 3, 5, 7)], [0, 1, 3, 6], atol=1e-14)
+        np.testing.assert_allclose([log[s]['out_nd'][0] for s in (1, 3, 5, 7)], [1, 3, 6, 10], atol=1e-14)
+
+    def test_start_time_shifts_model_steps(self):
+        # Steps end at t = 2, 4, ...: frames at 1, 3 are not at the end of a model step
+        log = []
+        with self.assertRaisesRegex(ValueError, 'not the end of a model step'):
+            self.drive(self.integrator_at_frame_rate(start_time=0.001), {1, 3, 5}, 6, log=log)
+        self.assertEqual(len(log), 1)    # t = 0 did not run, error at t = 1 ms
+        self.assertFalse(log[0]['ran'])
+
+    def test_start_time_with_matching_sensor(self):
+        log = self.drive(self.integrator_at_frame_rate(start_time=0.001), {2, 4, 6}, 8)
+        self.assertEqual([e['ran'] for e in log], [False, False, True, False, True, False, True, False])
+        np.testing.assert_allclose([log[s]['out_nd'][0] for s in (2, 4, 6)], [1.5, 4, 7.5], atol=1e-14)
+
+    def test_clock_driven_prediction_advances_state(self):
+        # Constant-velocity predictor: the state advances also at the phase without frame
+        A = np.array([[1.0, 1.0], [0.0, 1.0]])
+        gain = np.array([[0.6], [0.2]])
+        Z = np.zeros((2, 1))
+        C, D = np.array([[1.0, 0.0]]), np.zeros((1, 1))
+        data = SsrFilterData.from_phases([A, A], [Z, gain], [C, C], [D, D], output_uses_new_state=True,
+                                         sensor_schedule=[[False], [True]], target_device_idx=CPU)
+        frames = {1, 3, 5, 7, 9}
+        log = self.drive(self.make(data), frames, 10)
+        # Independent recursion with the same phase sequence
+        x, expected = np.zeros(2), []
+        for step in range(10):
+            u = (1.0 + step) if step % 2 == 1 else 0.0
+            B = gain[:, 0] if step % 2 == 1 else np.zeros(2)
+            x = A @ x + B * u
+            expected.append(C @ x)
+        self.assertTrue(all(e['ran'] for e in log))
+        np.testing.assert_allclose([e['out_nd'][0] for e in log], np.ravel(expected), rtol=0, atol=1e-12)
+        # The velocity state makes the output change also at the clock-driven steps
+        self.assertNotEqual(log[2]['out_nd'][0], log[1]['out_nd'][0])
+
+    def test_construction_errors(self):
+        periodic = self.half_rate_data()
+        with self.assertRaisesRegex(ValueError, 'simul_params'):
+            self.make(periodic, timed=False)
+        legacy = SsrFilterData.from_integrator([self.G], target_device_idx=CPU)
+        with self.assertRaisesRegex(ValueError, 'simul_params'):
+            self.make(legacy, timed=False, dt=0.002)
+        with self.assertRaisesRegex(ValueError, 'multiple'):
+            self.make(legacy, dt=0.0015)
+        with self.assertRaisesRegex(ValueError, 'multiple'):
+            self.make(periodic, dt=0.0015)
+
+    def test_legacy_input_driven_unchanged(self):
+        data = SsrFilterData.from_integrator([self.G], target_device_idx=CPU)
+        filt = self.make(data, timed=False)
+        frames = {3, 6, 9, 12}
+        log = self.drive(filt, frames, 13)
+        ran = [s for s, e in enumerate(log) if e['ran']]
+        self.assertEqual(ran, sorted(frames))
+        x, expected = 0.0, []
+        for step in sorted(frames):
+            x += self.G * (1.0 + step)
+            expected.append(x)
+        np.testing.assert_allclose([log[s]['out_nd'][0] for s in ran], expected, atol=1e-14)
+
+    def test_can_accelerate(self):
+        legacy = SsrFilterData.from_integrator([self.G], target_device_idx=CPU)
+        self.assertIsInstance(self.make(self.half_rate_data()).can_accelerate(), str)
+        self.assertIs(self.make(legacy, timed=False).can_accelerate(), True)
+        self.assertIs(self.make(legacy, dt=0.002).can_accelerate(), True)
+
+    def test_sparse_per_phase(self):
+        n = 100
+        I, Z = scipy.sparse.identity(n, format='csr'), scipy.sparse.csr_matrix((n, n))
+        data = SsrFilterData.from_phases([0.9 * I] * 2, [Z, 0.3 * I], [I] * 2, [Z] * 2,
+                                         output_uses_new_state=True, sensor_schedule=[[False], [True]],
+                                         target_device_idx=CPU)
+        rng = np.random.default_rng(0)
+        values = {s: rng.standard_normal(n) for s in (1, 3, 5)}
+        outs = {}
+        for sparse in (None, True, False):
+            filt = self.make(data, sparse=sparse)
+            if sparse is None:
+                for phase in range(2):
+                    for name in 'ABCD':
+                        self.assertTrue(filt._matvec_phases[phase][name].sparse, (phase, name))
+            log = self.drive(filt, set(values), 6, values=values)
+            outs[sparse] = np.array([e['out'] for e in log])
+        # Independent recursion: x <- 0.9 x (+ 0.3 u at the frames)
+        x, expected = np.zeros(n), []
+        for step in range(6):
+            x = 0.9 * x + (0.3 * values[step] if step in values else 0.0)
+            expected.append(x.copy())
+        np.testing.assert_allclose(outs[None], expected, atol=1e-13)
+        np.testing.assert_allclose(outs[True], outs[False], atol=1e-13)
+        np.testing.assert_allclose(outs[None], outs[True], atol=1e-13)
 
 
 class TestPeriodicSparseMatrixValidation(unittest.TestCase):
