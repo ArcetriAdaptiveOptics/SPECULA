@@ -26,8 +26,9 @@ class PeriodicSparseMatrix:
         if len(self.shape) != 2 or self.indptr.shape != (self.shape[0] + 1,):
             raise ValueError(f"indptr must have {self.shape[0] + 1} elements for shape {self.shape}, "
                              f"got {self.indptr.shape}")
-        if self.data.ndim != 2 or self.data.shape[1] != self.indices.size:
-            raise ValueError(f"data must have shape (T, {self.indices.size}), got {self.data.shape}")
+        if self.data.ndim != 2 or self.data.shape[1] != self.indices.size or self.data.shape[0] < 1:
+            raise ValueError(f"data must have shape (T, {self.indices.size}) with T >= 1, "
+                             f"got {self.data.shape}")
         if self.indptr[0] != 0 or self.indptr[-1] != self.indices.size or np.any(np.diff(self.indptr) < 0):
             raise ValueError("indptr must start at 0, be non-decreasing and end at the number of elements")
         if self.indices.size and (self.indices.min() < 0 or self.indices.max() >= self.shape[1]):
@@ -36,8 +37,16 @@ class PeriodicSparseMatrix:
     @classmethod
     def from_matrices(cls, matrices):
         """From a list of T 2D matrices of equal shape (numpy, cupy or scipy.sparse), one per phase."""
-        mats = [scipy.sparse.csr_matrix(m if scipy.sparse.issparse(m) else cpuArray(m), dtype=np.float64)
-                for m in matrices]
+        mats = []
+        for m in matrices:
+            if not scipy.sparse.issparse(m):
+                m = np.asarray(cpuArray(m))
+                # csr_matrix() would silently turn a 1D array into a (1, k) matrix
+                if m.ndim != 2:
+                    raise ValueError(f"Each phase must be a 2D matrix, got an array with {m.ndim} "
+                                     f"dimensions. A matrix written as a nested list is read as a "
+                                     f"list of phases: pass it as a numpy array.")
+            mats.append(scipy.sparse.csr_matrix(m, dtype=np.float64))
         shapes = {m.shape for m in mats}
         if len(shapes) != 1:
             raise ValueError(f"All phases must have the same shape, got {sorted(shapes)}")
@@ -196,7 +205,8 @@ class SsrFilterData(BaseDataObj):
             # Single matrix: unwrap from list
             A, B, C, D = A[0], B[0], C[0], D[0]
 
-        # A, B, C, D are now single matrices (dense or scipy.sparse), stored sparse
+        # A, B, C, D are now single matrices: dense, or scipy.sparse from the block-diagonal
+        # construction. Sparse inputs are not accepted here: use from_phases()
         self._set_matrices(*(PeriodicSparseMatrix.from_matrices([m]) for m in (A, B, C, D)))
         # This constructor describes filters with one input and one output each
         if self.n_outputs != self.n_inputs:
@@ -264,7 +274,10 @@ class SsrFilterData(BaseDataObj):
         if sensor_inputs is None:
             sensor_inputs = [self.n_inputs - command_inputs]
         sensor_inputs = [int(n) for n in np.atleast_1d(sensor_inputs)]
-        if min(sensor_inputs) < 0 or sum(sensor_inputs) + command_inputs != self.n_inputs:
+        if len(sensor_inputs) == 0 or min(sensor_inputs) < 1:
+            raise ValueError(f"There must be at least one sensor, each with at least one input, "
+                             f"got sensor_inputs={sensor_inputs}")
+        if sum(sensor_inputs) + command_inputs != self.n_inputs:
             raise ValueError(f"sensor_inputs {sensor_inputs} plus command_inputs {command_inputs} "
                              f"must add up to the {self.n_inputs} columns of B")
         self.sensor_inputs = sensor_inputs
@@ -300,8 +313,16 @@ class SsrFilterData(BaseDataObj):
         self.total_states = A.shape[0]
         self.n_inputs = B.shape[1]
         self.n_outputs = C.shape[0]
-        self.nfilter = self.n_inputs
         self._validate_dimensions()
+
+    @property
+    def nfilter(self):
+        """Number of filters with one input and one output each: defined only when there are
+        as many outputs as inputs (BaseFilter uses it for both)."""
+        if self.n_inputs != self.n_outputs:
+            raise ValueError(f"nfilter is defined for as many outputs as inputs, this system has "
+                             f"{self.n_inputs} inputs and {self.n_outputs} outputs")
+        return self.n_inputs
 
     def to_sparse(self, name, phase=0):
         """
@@ -553,7 +574,7 @@ class SsrFilterData(BaseDataObj):
         """
         Save the system to a file (FITS, npz, npy or HDF5, from the extension).
 
-        Header: VERSION, NPHASES, NSTATES, NINPUTS, NOUTPUTS, NFILTER (= NINPUTS), OUTNEW (output_uses_new_state),
+        Header: VERSION, NPHASES, NSTATES, NINPUTS, NOUTPUTS, NFILTER (= NINPUTS, only if equal to NOUTPUTS), OUTNEW (output_uses_new_state),
         CMDINPUT (command_inputs). Arrays: m_indptr, m_indices, m_data for m = a, b, c, d;
         sensor_inputs (n_sensors,); sensor_schedule (T, n_sensors), uint8.
         """
@@ -563,7 +584,8 @@ class SsrFilterData(BaseDataObj):
         hdr['NSTATES'] = self.total_states
         hdr['NINPUTS'] = self.n_inputs
         hdr['NOUTPUTS'] = self.n_outputs
-        hdr['NFILTER'] = (self.nfilter, 'same as NINPUTS, kept from version 1')
+        if self.n_inputs == self.n_outputs:
+            hdr['NFILTER'] = (self.nfilter, 'same as NINPUTS, kept from version 1')
         hdr['OUTNEW'] = (self.output_uses_new_state, 'output uses the new state x[k+1]')
         hdr['CMDINPUT'] = (self.command_inputs, 'size of the applied-command input block')
         arrays = {}
@@ -702,6 +724,13 @@ class SsrFilterData(BaseDataObj):
         return SsrFilterData(A_list, B_list, C_list, D_list,
                            target_device_idx=target_device_idx)
 
+    def _block_labels(self):
+        """Block (strongly connected component) of each state, see state_blocks()."""
+        A = self._matrices['A']
+        pattern = scipy.sparse.csr_matrix((np.ones(A.indices.size), A.indices, A.indptr), shape=A.shape)
+        _, labels = scipy.sparse.csgraph.connected_components(pattern, directed=True, connection='strong')
+        return labels
+
     def state_blocks(self):
         """
         Blocks of states that evolve together: the strongly connected components of the
@@ -714,10 +743,9 @@ class SsrFilterData(BaseDataObj):
         list of ndarray
             State indices of each block (order not specified).
         """
-        A = self._matrices['A']
-        pattern = scipy.sparse.csr_matrix((np.ones(A.indices.size), A.indices, A.indptr), shape=A.shape)
-        n_blocks, labels = scipy.sparse.csgraph.connected_components(pattern, directed=True,
-                                                                     connection='strong')
+        if self.total_states == 0:
+            return []
+        labels = self._block_labels()
         order = np.argsort(labels, kind='stable')
         splits = np.flatnonzero(np.diff(labels[order])) + 1
         return np.split(order, splits)
@@ -736,14 +764,39 @@ class SsrFilterData(BaseDataObj):
         ndarray, complex128
             The total_states eigenvalues, block by block (order not specified).
         """
+        n = self.total_states
+        if n == 0:
+            return np.empty(0, dtype=np.complex128)
+        labels = self._block_labels()
+        n_blocks = labels.max() + 1
+        # Position of each state inside its block (0 ... size-1), and block sizes
+        order = np.argsort(labels, kind='stable')
+        sizes = np.bincount(labels, minlength=n_blocks)
+        first = np.concatenate(([0], np.cumsum(sizes)[:-1]))     # (n_blocks,) start in `order`
+        pos = np.empty(n, dtype=np.int64)
+        pos[order] = np.arange(n) - first[labels[order]]
+        # Blocks of equal size are processed together: slot of each block in its size group
+        slot = np.empty(n_blocks, dtype=np.int64)
+        for size in np.unique(sizes):
+            in_group = np.flatnonzero(sizes == size)
+            slot[in_group] = np.arange(in_group.size)
+
         A = self._matrices['A']
-        phases = [A.phase(t) for t in range(self.n_phases)]
+        rows = np.repeat(np.arange(n), np.diff(A.indptr))           # (nnz,) row of each element
+        inside = labels[rows] == labels[A.indices]                  # element of a diagonal block
+        b = labels[rows[inside]]
+        i, j = pos[rows[inside]], pos[A.indices[inside]]
+
         eigenvalues = []
-        for block in self.state_blocks():
-            phi = np.eye(block.size)
-            for A_t in phases:
-                phi = A_t[block][:, block].toarray() @ phi
-            eigenvalues.append(np.linalg.eigvals(phi))
+        for size in np.unique(sizes):
+            sel = sizes[b] == size                                  # elements of this size group
+            n_group = np.count_nonzero(sizes == size)
+            phi = np.broadcast_to(np.eye(size), (n_group, size, size)).copy()
+            for t in range(self.n_phases):
+                A_t = np.zeros((n_group, size, size))               # diagonal blocks of phase t
+                A_t[slot[b[sel]], i[sel], j[sel]] = A.data[t, inside][sel]
+                phi = np.matmul(A_t, phi)                           # batched over the blocks
+            eigenvalues.append(np.linalg.eigvals(phi).ravel())
         return np.concatenate(eigenvalues).astype(np.complex128)
 
     def is_stable(self):

@@ -197,6 +197,107 @@ class TestFromPhasesMetadata(unittest.TestCase):
             SsrFilterData.from_phases([I, I], [I, I, I], I, Z, target_device_idx=CPU)
 
 
+class TestNfilterAndInputChecks(unittest.TestCase):
+
+    def test_nfilter_square_is_number_of_gains(self):
+        data = SsrFilterData.from_integrator([0.5, 0.3, 0.2], target_device_idx=CPU)
+        self.assertEqual(data.n_inputs, data.n_outputs)
+        self.assertEqual(data.nfilter, 3)
+
+    def test_nfilter_non_square_raises(self):
+        given, _, kwargs = general_system()
+        data = SsrFilterData.from_phases(given['A'], given['B'], given['C'], given['D'],
+                                         target_device_idx=CPU, **kwargs)
+        self.assertEqual((data.n_inputs, data.n_outputs), (4, 2))
+        with self.assertRaises(ValueError):
+            data.nfilter
+
+    def test_nested_list_matrix_rejected(self):
+        A = [np.eye(2), 0.5 * np.eye(2)]
+        B, C = np.eye(2), np.eye(2)
+        with self.assertRaisesRegex(ValueError, 'nested list'):
+            SsrFilterData.from_phases(A, B, C, [[1.0, 2.0], [3.0, 4.0]], target_device_idx=CPU)
+
+    def test_1d_phase_rejected(self):
+        A, B, C = np.eye(2), np.eye(2), np.eye(2)
+        with self.assertRaises(ValueError):
+            SsrFilterData.from_phases(A, B, C, np.array([1.0, 2.0]), target_device_idx=CPU)
+        with self.assertRaises(ValueError):
+            SsrFilterData.from_phases(A, B, C, [np.array([1.0, 2.0])], target_device_idx=CPU)
+
+    def test_2d_numpy_matrix_not_in_list_accepted(self):
+        D = np.array([[1.0, 2.0], [3.0, 4.0]])
+        data = SsrFilterData.from_phases([np.eye(2), 0.5 * np.eye(2)], np.eye(2), np.eye(2), D,
+                                         target_device_idx=CPU)
+        self.assertEqual(data.n_phases, 2)
+        for t in range(2):
+            np.testing.assert_array_equal(data.to_dense('D', t), D)
+
+    def build_sensors(self, m=2, **kwargs):
+        return SsrFilterData.from_phases(0.5 * np.eye(1), np.ones((1, m)), np.ones((1, 1)),
+                                         np.zeros((1, m)), target_device_idx=CPU, **kwargs)
+
+    def test_empty_sensor_inputs_rejected(self):
+        with self.assertRaises(ValueError):
+            self.build_sensors(sensor_inputs=[])
+
+    def test_sensor_block_of_size_zero_rejected(self):
+        with self.assertRaises(ValueError):
+            self.build_sensors(sensor_inputs=[0, 2])
+
+    def test_no_sensor_left_rejected(self):
+        # All the inputs are command inputs and sensor_inputs=None: no sensor remains
+        with self.assertRaises(ValueError):
+            self.build_sensors(m=2, command_inputs=2)
+
+    def test_valid_sensor_split_accepted(self):
+        data = self.build_sensors(m=2, sensor_inputs=[1, 1])
+        self.assertEqual(data.n_sensors, 2)
+        data = self.build_sensors(m=2, command_inputs=1)
+        self.assertEqual(data.sensor_inputs, [1])
+
+
+class TestZeroStateSystem(unittest.TestCase):
+    """Pure feedthrough y = D u, with no state."""
+
+    D = np.array([[1.0, 2.0], [3.0, 4.0]])
+
+    def build(self):
+        return SsrFilterData.from_phases(np.zeros((0, 0)), np.zeros((0, 2)), np.zeros((2, 0)),
+                                         self.D, target_device_idx=CPU)
+
+    def test_properties(self):
+        data = self.build()
+        self.assertEqual(data.total_states, 0)
+        self.assertEqual((data.n_inputs, data.n_outputs, data.n_phases), (2, 2, 1))
+        self.assertEqual(data.state_blocks(), [])
+        ev = data.get_eigenvalues()
+        self.assertEqual(ev.dtype, np.complex128)
+        self.assertEqual(ev.shape, (0,))
+        self.assertTrue(data.is_stable())  # vacuously
+        np.testing.assert_array_equal(data.to_dense('D'), self.D)
+        self.assertEqual(data.to_dense('A').shape, (0, 0))
+
+    def round_trip(self, ext):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'zero' + ext)
+            self.build().save(path)
+            restored = SsrFilterData.restore(path, target_device_idx=CPU)
+        self.assertEqual(restored.total_states, 0)
+        self.assertEqual(restored.get_eigenvalues().shape, (0,))
+        np.testing.assert_array_equal(restored.to_dense('D'), self.D)
+        self.assertEqual(restored.to_dense('B').shape, (0, 2))
+        self.assertEqual(restored.to_dense('C').shape, (2, 0))
+
+    def test_round_trip_npz(self):
+        self.round_trip('.npz')
+
+    def test_round_trip_other_formats(self):
+        for ext in ('.fits', '.npy', '.h5'):
+            with self.subTest(ext=ext):
+                self.round_trip(ext)
+
+
 class TestSaveRestore(unittest.TestCase):
 
     def setUp(self):
@@ -221,7 +322,11 @@ class TestSaveRestore(unittest.TestCase):
         with storage.read_object(path) as f:
             hdr = f.header
             self.assertEqual(hdr['VERSION'], 2)
-            self.assertEqual(hdr['NFILTER'], hdr['NINPUTS'])
+            # NFILTER only for as many outputs as inputs (filters with one input and one output)
+            if hdr['NINPUTS'] == hdr['NOUTPUTS']:
+                self.assertEqual(hdr['NFILTER'], hdr['NINPUTS'])
+            else:
+                self.assertNotIn('NFILTER', hdr)
         self.assert_same(data, SsrFilterData.restore(path, target_device_idx=CPU))
 
     def test_general_system(self):
@@ -231,6 +336,20 @@ class TestSaveRestore(unittest.TestCase):
         for ext in ('.fits', '.npz', '.npy', '.h5'):
             with self.subTest(ext=ext):
                 self.round_trip(data, ext)
+
+    def test_restore_non_square_system(self):
+        given, _, kwargs = general_system()
+        data = SsrFilterData.from_phases(given['A'], given['B'], given['C'], given['D'],
+                                         target_device_idx=CPU, **kwargs)
+        for ext in ('.fits', '.npz', '.npy', '.h5'):
+            with self.subTest(ext=ext):
+                path = os.path.join(self.dir, 'nonsq' + ext)
+                data.save(path)
+                restored = SsrFilterData.restore(path, target_device_idx=CPU)
+                self.assertEqual(restored.n_outputs, 2)
+                self.assertEqual(restored.n_inputs, 4)
+                with self.assertRaises(ValueError):
+                    restored.nfilter
 
     def test_legacy_integrator(self):
         data = SsrFilterData.from_integrator([0.5, 0.3, 0.2], ff=[0.9, 1.0, 0.95], target_device_idx=CPU)
@@ -304,6 +423,46 @@ class TestLargeSystem(unittest.TestCase):
         self.assertEqual(ev.shape, (4000,))
         np.testing.assert_allclose(ev, 0.1, atol=1e-14)
         self.assertTrue(data.is_stable())
+
+    def test_eigenvalues_1000_filters_of_20_states(self):
+        data = SsrFilterData(*chain_filters(1000), target_device_idx=CPU)
+        t0 = time.perf_counter()
+        ev = data.get_eigenvalues()
+        elapsed = time.perf_counter() - t0
+        print(f"\nget_eigenvalues, T=1, 20000 states: {elapsed:.3f} s")
+        self.assertEqual(ev.dtype, np.complex128)
+        self.assertEqual(ev.shape, (20000,))
+        np.testing.assert_allclose(ev, 0.1, rtol=1e-12, atol=0)
+        self.assertTrue(data.is_stable())
+
+    def periodic_chain(self, scales):
+        """1000 filters of 20 states, phase t has A = scales[t] * (0.1 I + 0.5 subdiagonal)."""
+        A1, B1, C1, D1 = (m[0] for m in chain_filters(1))
+        blk = lambda M: scipy.sparse.block_diag([M] * 1000, format='csr')
+        A = [scipy.sparse.csr_matrix(s * blk(A1)) for s in scales]
+        return SsrFilterData.from_phases(A, blk(B1), blk(C1), blk(D1), target_device_idx=CPU)
+
+    def check_periodic_eigenvalues(self, scales, label):
+        data = self.periodic_chain(scales)
+        self.assertEqual(data.n_phases, len(scales))
+        self.assertEqual(data.total_states, 20000)
+        t0 = time.perf_counter()
+        ev = data.get_eigenvalues()
+        elapsed = time.perf_counter() - t0
+        print(f"\nget_eigenvalues, T={len(scales)} ({label}), 20000 states: {elapsed:.3f} s")
+        # Each state is its own block: the monodromy of a 1-state block is the product
+        # of the diagonal values 0.1 * scale_t over the period
+        expected = np.prod(0.1 * np.asarray(scales))
+        self.assertEqual(ev.shape, (20000,))
+        np.testing.assert_allclose(ev, expected, rtol=1e-12, atol=0)
+        self.assertTrue(data.is_stable())
+        self.assertLess(elapsed, 2.0)
+
+    def test_eigenvalues_periodic_T10_all_equal(self):
+        self.check_periodic_eigenvalues([1.0] * 10, 'equal phases')  # 0.1**10
+
+    def test_eigenvalues_periodic_T10_alternating(self):
+        self.check_periodic_eigenvalues([1.0, 0.5] * 5, 'A, 0.5 A alternating')  # (0.1 * 0.05)**5
 
     def test_state_blocks_count_1000_filters(self):
         data = SsrFilterData(*chain_filters(1000), target_device_idx=CPU)
@@ -453,6 +612,14 @@ class TestPeriodicSparseMatrixValidation(unittest.TestCase):
             PeriodicSparseMatrix((2, 2), [0, 1, 2], [0, 2], np.ones((1, 2)))
         with self.assertRaises(ValueError):
             PeriodicSparseMatrix((2, 2), [0, 1, 2], [0, -1], np.ones((1, 2)))
+
+    def test_zero_phases_rejected(self):
+        with self.assertRaises(ValueError):
+            PeriodicSparseMatrix((2, 2), [0, 1, 2], [0, 1], np.zeros((0, 2)))
+
+    def test_from_matrices_empty_list_rejected(self):
+        with self.assertRaises(ValueError):
+            PeriodicSparseMatrix.from_matrices([])
 
     def test_valid(self):
         m = PeriodicSparseMatrix((2, 2), [0, 1, 2], [1, 0], np.array([[1.0, 2.0], [3.0, 4.0]]))
