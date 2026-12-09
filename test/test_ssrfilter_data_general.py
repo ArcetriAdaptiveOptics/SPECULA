@@ -619,15 +619,18 @@ class TestSsrFilterChecks(unittest.TestCase):
         with_command = SsrFilterData.from_phases(0.5 * I, np.ones((1, 2)), I, np.zeros((1, 2)),
                                                  sensor_inputs=[1], command_inputs=1,
                                                  target_device_idx=CPU)
-        for name, data in (('two sensors', two_sensors), ('command input', with_command)):
-            with self.subTest(name):
-                with self.assertRaises(ValueError):
-                    self.make(data)
-        # A periodic model is supported, but needs the loop time step
+        with self.assertRaises(ValueError):
+            self.make(with_command)
+        # Several sensors are supported, but need the loop time step
         from iteras.data_objects.sim_params import SimParams
+        simul_params = SimParams(time_step=0.001, total_time=1.0)
+        with self.assertRaisesRegex(ValueError, 'simul_params'):
+            self.make(two_sensors)
+        self.make(two_sensors, simul_params=simul_params)
+        # A periodic model is supported, but needs the loop time step
         with self.assertRaisesRegex(ValueError, 'simul_params'):
             self.make(periodic)
-        filt = self.make(periodic, simul_params=SimParams(time_step=0.001, total_time=1.0))
+        filt = self.make(periodic, simul_params=simul_params)
         self.assertEqual(len(filt._matvec_phases), 2)
 
     def test_output_uses_new_state_inherited(self):
@@ -973,6 +976,300 @@ class TestPeriodicTiming(unittest.TestCase):
         np.testing.assert_allclose(outs[None], expected, atol=1e-13)
         np.testing.assert_allclose(outs[True], outs[False], atol=1e-13)
         np.testing.assert_allclose(outs[None], outs[True], atol=1e-13)
+
+
+class TestMultiSensor(unittest.TestCase):
+    """
+    SsrFilter with several sensors through delta_comm_list (one BaseValue per sensor, each with its
+    own generation_time). Loop time step 1 ms. Reference model: three integrators, the first fed by
+    a fast sensor (1 input, every step), the other two by a slow sensor (2 inputs, frames at the
+    odd steps, CCD dt = 2 ms): x0 += g*fast at every step, x1, x2 += g*slow at the frames only.
+    """
+    G = 0.5
+    SCHEDULE = [[True, False], [True, True]]
+    SLOW_FRAMES = {1, 3, 5}
+
+    @staticmethod
+    def sim_params():
+        from iteras.data_objects.sim_params import SimParams
+        return SimParams(time_step=0.001, total_time=1.0)
+
+    def make(self, data, timed=True, **kwargs):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        if timed:
+            kwargs.setdefault('simul_params', self.sim_params())
+        return SsrFilter(data, target_device_idx=CPU, precision=0, **kwargs)
+
+    def two_sensor_data(self):
+        """Phase 0: only the fast sensor (columns 1, 2 of B zero); phase 1: both."""
+        g = self.G
+        B1 = g * np.eye(3)
+        B0 = B1.copy()
+        B0[:, 1:] = 0
+        return SsrFilterData.from_phases(np.eye(3), [B0, B1], np.eye(3), np.zeros((3, 3)),
+                                         output_uses_new_state=True, sensor_inputs=[1, 2],
+                                         sensor_schedule=self.SCHEDULE, target_device_idx=CPU)
+
+    @staticmethod
+    def fast_value(step):
+        return np.array([1.0 + step])
+
+    @staticmethod
+    def slow_value(step):
+        return np.array([10.0 * step, -float(step)])
+
+    def drive(self, filt, slow_frames, n_steps, gain_mod=None, slow_size=2, fast_size=1, log=None):
+        """
+        Loop steps 0..n_steps-1. The fast value is refreshed at every step, the slow one at the
+        steps in slow_frames; it is NaN before the first frame and keeps its previous value (and
+        its old generation_time) between frames. Returns the out_comm of each step; log is filled
+        step by step, so that after an exception its length is the step at which it was raised.
+        """
+        from iteras.base_value import BaseValue
+        log = [] if log is None else log
+        fast = BaseValue(value=np.full(fast_size, np.nan), target_device_idx=CPU)
+        slow = BaseValue(value=np.full(slow_size, np.nan), target_device_idx=CPU)
+        filt.inputs['delta_comm_list'].set([fast, slow])
+        if gain_mod is not None:
+            gm = BaseValue(value=np.atleast_1d(np.asarray(gain_mod, dtype=float)), target_device_idx=CPU)
+            filt.inputs['gain_mod'].set(gm)
+        filt.setup()
+        for step in range(n_steps):
+            t = filt.seconds_to_t(0.001 * step)
+            fast.value = np.resize(self.fast_value(step), fast_size)
+            fast.generation_time = t
+            if gain_mod is not None:
+                gm.generation_time = t
+            if step in slow_frames:
+                slow.value = np.resize(self.slow_value(step), slow_size)
+                slow.generation_time = t
+            ran = filt.check_ready(t)
+            if ran:
+                filt.trigger()
+                filt.post_trigger()
+            log.append(np.array(filt.out_comm.value))
+        return log
+
+    def expected(self, n_steps, slow_frames, gains=(1.0, 1.0, 1.0)):
+        """Independent recursion of the three integrators."""
+        x, out = np.zeros(3), []
+        for step in range(n_steps):
+            x[0] += self.G * gains[0] * self.fast_value(step)[0]
+            if step in slow_frames:
+                x[1:] += self.G * np.asarray(gains[1:]) * self.slow_value(step)
+            out.append(x.copy())
+        return np.array(out)
+
+    def test_fast_and_slow_sensor(self):
+        log = self.drive(self.make(self.two_sensor_data()), self.SLOW_FRAMES, 7)
+        out = np.array(log)
+        # The NaN of the slow sensor (before the first frame and held between frames) never enters
+        self.assertTrue(np.all(np.isfinite(out)))
+        np.testing.assert_allclose(out, self.expected(7, self.SLOW_FRAMES), rtol=0, atol=1e-12)
+        # The slow integrators are constant between frames, the fast one is not
+        np.testing.assert_allclose(out[2, 1:], out[1, 1:], atol=1e-14)
+        self.assertNotEqual(out[2, 0], out[1, 0])
+
+    def test_missing_slow_frame_rejected(self):
+        log = []
+        with self.assertRaisesRegex(ValueError, 'sensor_schedule'):
+            self.drive(self.make(self.two_sensor_data()), {1, 5}, 7, log=log)
+        self.assertEqual(len(log), 3)    # at t = 3 ms
+
+    def test_early_slow_frame_rejected(self):
+        log = []
+        with self.assertRaisesRegex(ValueError, 'sensor_schedule'):
+            self.drive(self.make(self.two_sensor_data()), {1, 2, 5}, 7, log=log)
+        self.assertEqual(len(log), 2)    # at t = 2 ms
+
+    def test_missing_fast_frame_rejected(self):
+        # A list input that is never refreshed (generation_time stays at its initial value)
+        from iteras.base_value import BaseValue
+        filt = self.make(self.two_sensor_data())
+        fast = BaseValue(value=np.zeros(1), target_device_idx=CPU)
+        slow = BaseValue(value=np.zeros(2), target_device_idx=CPU)
+        filt.inputs['delta_comm_list'].set([fast, slow])
+        filt.setup()
+        with self.assertRaisesRegex(ValueError, 'sensor_schedule'):
+            filt.check_ready(0)
+
+    def test_setup_requires_exactly_one_input_kind(self):
+        from iteras.base_value import BaseValue
+        value = lambda n: BaseValue(value=np.zeros(n), target_device_idx=CPU)
+        # Both connected
+        filt = self.make(self.two_sensor_data())
+        filt.inputs['delta_comm'].set(value(3))
+        filt.inputs['delta_comm_list'].set([value(1), value(2)])
+        with self.assertRaisesRegex(ValueError, 'delta_comm'):
+            filt.setup()
+        # Nothing connected
+        with self.assertRaisesRegex(ValueError, 'delta_comm'):
+            self.make(self.two_sensor_data()).setup()
+        # delta_comm for a model with two sensors
+        filt = self.make(self.two_sensor_data())
+        filt.inputs['delta_comm'].set(value(3))
+        with self.assertRaisesRegex(ValueError, 'delta_comm_list'):
+            filt.setup()
+        # One element for two sensors
+        filt = self.make(self.two_sensor_data())
+        filt.inputs['delta_comm_list'].set([value(3)])
+        with self.assertRaisesRegex(ValueError, 'delta_comm_list has 1 inputs'):
+            filt.setup()
+        # Too many elements
+        filt = self.make(self.two_sensor_data())
+        filt.inputs['delta_comm_list'].set([value(1), value(1), value(1)])
+        with self.assertRaisesRegex(ValueError, 'delta_comm_list has 3 inputs'):
+            filt.setup()
+
+    def test_wrong_size_of_slow_input(self):
+        log = []
+        with self.assertRaisesRegex(ValueError, r'input 1 of delta_comm_list.*size 3'):
+            self.drive(self.make(self.two_sensor_data()), self.SLOW_FRAMES, 7, slow_size=3, log=log)
+        self.assertEqual(len(log), 1)    # at its first frame, t = 1 ms
+
+    def test_size_one_is_not_broadcast_in_a_block(self):
+        with self.assertRaisesRegex(ValueError, r'input 1 of delta_comm_list.*size 1'):
+            self.drive(self.make(self.two_sensor_data()), self.SLOW_FRAMES, 7, slow_size=1)
+
+    def test_wrong_size_of_fast_input(self):
+        log = []
+        with self.assertRaisesRegex(ValueError, r'input 0 of delta_comm_list.*size 2'):
+            self.drive(self.make(self.two_sensor_data()), self.SLOW_FRAMES, 7, fast_size=2, log=log)
+        self.assertEqual(len(log), 0)    # at t = 0
+
+    def test_gain_mod_of_all_inputs(self):
+        gains = [1.0, 2.0, 0.0]
+        log = self.drive(self.make(self.two_sensor_data()), self.SLOW_FRAMES, 7, gain_mod=gains)
+        out = np.array(log)
+        np.testing.assert_allclose(out, self.expected(7, self.SLOW_FRAMES, gains), rtol=0, atol=1e-12)
+        self.assertTrue(np.all(out[:, 2] == 0))                  # x2 never fed
+        self.assertNotEqual(out[-1, 1], 0)
+
+    def test_scalar_gain_mod(self):
+        log = self.drive(self.make(self.two_sensor_data()), self.SLOW_FRAMES, 7, gain_mod=2.0)
+        np.testing.assert_allclose(np.array(log), self.expected(7, self.SLOW_FRAMES, [2.0] * 3),
+                                   rtol=0, atol=1e-12)
+
+    def test_gain_mod_of_one_block_rejected(self):
+        # Size 2 is the block of the slow sensor, not the 3 inputs of the model
+        with self.assertRaisesRegex(ValueError, 'gain_mod'):
+            self.drive(self.make(self.two_sensor_data()), self.SLOW_FRAMES, 7, gain_mod=[1.0, 2.0])
+
+    def test_one_sensor_list_same_as_delta_comm(self):
+        from iteras.base_value import BaseValue
+        outs = {}
+        for kind in ('delta_comm', 'delta_comm_list'):
+            data = SsrFilterData.from_integrator([self.G, 2 * self.G], target_device_idx=CPU)
+            filt = self.make(data, timed=False)
+            inp = BaseValue(value=np.zeros(2), target_device_idx=CPU)
+            filt.inputs[kind].set(inp if kind == 'delta_comm' else [inp])
+            filt.setup()
+            out = []
+            for step in range(5):
+                inp.value = np.array([1.0 + step, 3.0 - step])
+                inp.generation_time = filt.seconds_to_t(0.001 * step)
+                self.assertTrue(filt.check_ready(inp.generation_time))   # input-driven: runs at each frame
+                filt.trigger()
+                filt.post_trigger()
+                out.append(np.array(filt.out_comm.value))
+            outs[kind] = np.array(out)
+        np.testing.assert_array_equal(outs['delta_comm_list'], outs['delta_comm'])
+        # Independent: cumulative sums of the inputs, times the gains
+        steps = np.arange(5)
+        expected = np.stack([self.G * np.cumsum(1.0 + steps), 2 * self.G * np.cumsum(3.0 - steps)], axis=1)
+        np.testing.assert_allclose(outs['delta_comm_list'], expected, atol=1e-14)
+
+    def test_one_sensor_list_not_refreshed_is_not_run(self):
+        # Legacy input-driven mode: no frame, no trigger
+        from iteras.base_value import BaseValue
+        filt = self.make(SsrFilterData.from_integrator([self.G], target_device_idx=CPU), timed=False)
+        inp = BaseValue(value=np.ones(1), target_device_idx=CPU)
+        filt.inputs['delta_comm_list'].set([inp])
+        filt.setup()
+        inp.generation_time = 1
+        self.assertTrue(filt.check_ready(1))
+        filt.trigger()
+        filt.post_trigger()
+        self.assertFalse(filt.check_ready(2))
+
+    def test_two_sensors_without_simul_params_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'simul_params'):
+            self.make(self.two_sensor_data(), timed=False)
+
+    def test_fusion_of_two_sensors_static_gain(self):
+        # Two sensors of the same 1-D quantity, y = 0.25 s0 + 0.75 s1, no state
+        from iteras.base_value import BaseValue
+        data = SsrFilterData.from_phases(np.zeros((0, 0)), np.zeros((0, 2)), np.zeros((1, 0)),
+                                         np.array([[0.25, 0.75]]), sensor_inputs=[1, 1],
+                                         target_device_idx=CPU)
+        filt = self.make(data)
+        s0 = BaseValue(value=np.zeros(1), target_device_idx=CPU)
+        s1 = BaseValue(value=np.zeros(1), target_device_idx=CPU)
+        filt.inputs['delta_comm_list'].set([s0, s1])
+        filt.setup()
+        for step in range(5):
+            t = filt.seconds_to_t(0.001 * step)
+            s0.value, s1.value = np.array([1.0 + step]), np.array([10.0 - 2 * step])
+            s0.generation_time = s1.generation_time = t
+            self.assertTrue(filt.check_ready(t))
+            filt.trigger()
+            filt.post_trigger()
+            expected = 0.25 * (1.0 + step) + 0.75 * (10.0 - 2 * step)
+            np.testing.assert_allclose(filt.out_comm.value, [expected], rtol=0, atol=1e-14)
+
+    def test_simul_with_two_generators(self):
+        # Whole simulation built from a yml: two WaveGenerator sources (a constant and a ramp)
+        # connected to delta_comm_list, model saved in a file and loaded with ssr_filter_data_object
+        import textwrap
+        from specula.simul import Simul
+        g = self.G
+        data = SsrFilterData.from_phases(np.eye(2), g * np.eye(2), np.eye(2), np.zeros((2, 2)),
+                                         output_uses_new_state=True, sensor_inputs=[1, 1],
+                                         target_device_idx=CPU)
+        with tempfile.TemporaryDirectory() as tmp:
+            model = os.path.join(tmp, 'model.npz')
+            data.save(model)
+            yml = os.path.join(tmp, 'params.yml')
+            with open(yml, 'w') as f:
+                f.write(textwrap.dedent(f"""
+                    main:
+                      class: 'SimulParams'
+                      root_dir: '{tmp}'
+                      total_time: 0.005
+                      time_step: 0.001
+
+                    const:
+                      class: 'WaveGenerator'
+                      target_device_idx: -1
+                      precision: 0
+                      wave_type: 'SIN'
+                      amp: [0.0]
+                      freq: [0.0]
+                      constant: [2.0]
+
+                    ramp:
+                      class: 'WaveGenerator'
+                      target_device_idx: -1
+                      precision: 0
+                      wave_type: 'SIN'
+                      amp: [0.0]
+                      freq: [0.0]
+                      slope: [1000.0]
+
+                    ssr:
+                      class: 'SsrFilter'
+                      target_device_idx: -1
+                      precision: 0
+                      simul_params_ref: 'main'
+                      ssr_filter_data_object: '{model}'
+                      inputs:
+                        delta_comm_list: ['const.output', 'ramp.output']
+                """))
+            simul = Simul(yml)
+            simul.run()
+            out = cpuArray(simul.objs['ssr'].out_comm.value)
+        # 5 steps, t = 0..4 ms: x0 += g*2 each step; x1 += g*(1000*t) = g*[0, 1, 2, 3, 4]
+        np.testing.assert_allclose(out, [g * 2 * 5, g * (0 + 1 + 2 + 3 + 4)], rtol=1e-12)
 
 
 class TestPeriodicSparseMatrixValidation(unittest.TestCase):

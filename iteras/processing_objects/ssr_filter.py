@@ -1,5 +1,8 @@
 import numpy as np
 
+from iteras.base_processing_obj import InputDesc
+from iteras.base_value import BaseValue
+from iteras.connections import InputList, InputValue
 from iteras.processing_objects.base_filter import BaseFilter
 from iteras.data_objects.sim_params import SimParams
 from iteras.data_objects.ssr_filter_data import SsrFilterData
@@ -102,9 +105,9 @@ class SsrFilter(BaseFilter):
         # Systems this object cannot run yet (multi-sensor, or with the applied
         # command as input)
         d = ssr_filter_data
-        if d.n_sensors != 1 or d.command_inputs != 0:
-            raise ValueError(f"SsrFilter supports one sensor input block and no command input, "
-                             f"got sensor_inputs={d.sensor_inputs}, command_inputs={d.command_inputs}")
+        if d.command_inputs != 0:
+            raise ValueError(f"SsrFilter does not support the applied command input yet, "
+                             f"got command_inputs={d.command_inputs}")
 
         self.ssr_filter_data = ssr_filter_data
 
@@ -126,11 +129,11 @@ class SsrFilter(BaseFilter):
         # Model time step. "Timed" filter: one trigger per model step, at the end of
         # it, with the strict checks of checkInputTimes(). Otherwise (T = 1 without dt)
         # the filter runs when its input is refreshed, as before
-        self._timed = dt is not None or d.n_phases > 1
+        self._timed = dt is not None or d.n_phases > 1 or d.n_sensors > 1
         if self._timed:
             if simul_params is None:
-                raise ValueError("SsrFilter needs simul_params (loop time step) with dt "
-                                 "or a periodic model")
+                raise ValueError("SsrFilter needs simul_params (loop time step) with dt, "
+                                 "a periodic model or several sensors")
             self._loop_dt = self.seconds_to_t(simul_params.time_step)
             self._dt = self._loop_dt if dt is None else self.seconds_to_t(dt)
             self._start_time = self.seconds_to_t(start_time)
@@ -139,6 +142,14 @@ class SsrFilter(BaseFilter):
                                  f"time_step={simul_params.time_step}")
         self._phase = 0
         self._refreshed = np.ones(d.n_sensors, dtype=bool)
+
+        # Sensor inputs: delta_comm (one sensor) or delta_comm_list (one value per
+        # sensor, in the order of sensor_inputs); one of the two, checked in setup()
+        self.inputs['delta_comm'] = InputValue(type=BaseValue, optional=True)
+        self.inputs['delta_comm_list'] = InputList(type=BaseValue, optional=True)
+        self._use_list = False
+        bounds = np.concatenate(([0], np.cumsum(d.sensor_inputs)))
+        self._sensor_slices = [slice(int(a), int(b)) for a, b in zip(bounds[:-1], bounds[1:])]
 
         # SSR-specific state
         self._x = self.xp.zeros(ssr_filter_data.total_states, dtype=self.dtype)
@@ -152,7 +163,25 @@ class SsrFilter(BaseFilter):
 
     @classmethod
     def input_names(cls):
-        return super().input_names()
+        names = super().input_names()
+        names['delta_comm'] = InputDesc(BaseValue, 'Input of a model with one sensor (or use delta_comm_list)')
+        names['delta_comm_list'] = InputDesc(BaseValue, 'Inputs of the sensors, in the order of '
+                                                        'sensor_inputs of the model (or use delta_comm)')
+        return names
+
+    def setup(self):
+        super().setup()
+        d = self.ssr_filter_data
+        single = self.local_inputs['delta_comm'] is not None
+        values = self.local_inputs['delta_comm_list']
+        if single == bool(values):
+            raise ValueError(f'{self.name}: connect either delta_comm or delta_comm_list (not both)')
+        if single and d.n_sensors != 1:
+            raise ValueError(f'{self.name}: the model has {d.n_sensors} sensors: use delta_comm_list')
+        if values and len(values) != d.n_sensors:
+            raise ValueError(f'{self.name}: delta_comm_list has {len(values)} input(s), '
+                             f'the model has {d.n_sensors} sensors')
+        self._use_list = bool(values)
 
     @classmethod
     def output_names(cls):
@@ -166,11 +195,16 @@ class SsrFilter(BaseFilter):
             return 'periodic model (T > 1): not captured in a CUDA graph yet'
         return True
 
+    def _sensor_values(self):
+        """The input value of each sensor (BaseValue or None), in the order of the model."""
+        if self._use_list:
+            return self.local_inputs['delta_comm_list']
+        return [self.local_inputs['delta_comm']]
+
     def _sensor_refreshed(self):
         """Which sensor inputs were refreshed at this step, (n_sensors,) bool."""
-        value = self.local_inputs['delta_comm']
-        t = None if value is None else value.generation_time
-        return np.array([t is not None and t >= self.current_time])
+        times = [None if v is None else v.generation_time for v in self._sensor_values()]
+        return np.array([t is not None and t >= self.current_time for t in times])
 
     def checkInputTimes(self):
         if not self._timed:
@@ -209,14 +243,22 @@ class SsrFilter(BaseFilter):
         super().prepare_trigger(t)
 
     def _read_inputs(self):
-        if self._refreshed[0]:
-            self._read_delta_comm()
+        # A sensor not refreshed has zero columns in B_t and D_t, but its stale value
+        # may be NaN (NaN * 0 = NaN), or None before its first frame: its block is set to 0
+        if not self._use_list and self._refreshed[0]:
+            self._read_delta_comm()     # as BaseFilter (also a size-1 input, broadcast)
         else:
-            # Sensor not refreshed: its columns of B_t and D_t are zero, but its stale
-            # value may be NaN (NaN * 0 = NaN), or None before its first frame
             if self.delta_comm is None:
                 self.delta_comm = self.xp.zeros(self._n_inputs, dtype=self.dtype)
-            self.delta_comm[:] = 0
+            for s, (value, block) in enumerate(zip(self._sensor_values(), self._sensor_slices)):
+                if not self._refreshed[s]:
+                    self.delta_comm[block] = 0
+                    continue
+                array = self.xp.atleast_1d(self.xp.asarray(value.value, dtype=self.dtype)).ravel()
+                if array.size != block.stop - block.start:
+                    raise ValueError(f'{self.name}: input {s} of delta_comm_list has size {array.size}, '
+                                     f'sensor_inputs of the model says {block.stop - block.start}')
+                self.delta_comm[block] = array
         self._read_gain_mod()
 
     def trigger_code(self):
