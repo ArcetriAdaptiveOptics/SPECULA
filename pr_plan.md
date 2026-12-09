@@ -97,7 +97,8 @@ One commit per step, each tested:
    Design functions must write exact zeros in the B, D columns of a sensor not refreshed.
 3. `to_dense`, `to_sparse`, compatibility properties; `SsrFilter` reads `output_uses_new_state`
    from the model (its argument becomes None = inherit) and rejects T > 1 or several input blocks
-   until PR 2. An explicit `output_uses_new_state` given to `SsrFilter` overrides the model.
+   until PR 2. An explicit `output_uses_new_state` given to `SsrFilter` overrides the model, with a warning
+   if different; the compatibility properties are read-only.
 4. Save / restore, `VERSION = 2`, four formats; version-1 files readable.
 5. Block-wise eigenvalues and stability; monodromy for T > 1.
 6. Docstring with the contracts above (timing parts marked provisional until PR 2).

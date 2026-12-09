@@ -250,10 +250,14 @@ class SsrFilterData(BaseDataObj):
         if self.n_phases != 1:
             raise ValueError(f"{name} is defined for a system with one phase, this one has "
                              f"{self.n_phases}: use to_dense({name!r}, phase) or to_sparse()")
-        return self.to_dense(name)
+        M = self.to_dense(name)
+        # A new copy at each call: read-only, so that data.A[i, j] = v raises
+        # instead of silently changing a copy
+        M.flags.writeable = False
+        return M
 
-    # Dense numpy float64 matrices of a time-invariant system, for compatibility.
-    # For large or periodic systems, use to_sparse() / to_dense().
+    # Dense numpy float64 matrices of a time-invariant system, read-only, for
+    # compatibility. For large or periodic systems, use to_sparse() / to_dense().
     @property
     def A(self):
         return self._dense('A')

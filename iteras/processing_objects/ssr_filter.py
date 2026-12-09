@@ -53,9 +53,6 @@ class SsrFilter(BaseFilter):
                              f"got {d.n_outputs} outputs and {d.n_inputs} inputs")
 
         self.ssr_filter_data = ssr_filter_data
-        if output_uses_new_state is None:
-            output_uses_new_state = ssr_filter_data.output_uses_new_state
-        self.output_uses_new_state = bool(output_uses_new_state)
 
         super().__init__(
             nfilter=ssr_filter_data.nfilter,
@@ -63,12 +60,20 @@ class SsrFilter(BaseFilter):
             target_device_idx=target_device_idx,
             precision=precision)
 
+        if output_uses_new_state is None:
+            output_uses_new_state = ssr_filter_data.output_uses_new_state
+        elif bool(output_uses_new_state) != ssr_filter_data.output_uses_new_state:
+            # Same matrices, different filter: a convention copied from another case is a likely mistake
+            self.logger.warning(f"output_uses_new_state={bool(output_uses_new_state)} overrides the value "
+                                f"{ssr_filter_data.output_uses_new_state} stored in ssr_filter_data")
+        self.output_uses_new_state = bool(output_uses_new_state)
+
         # SSR-specific state
         self._x = self.xp.zeros(ssr_filter_data.total_states, dtype=self.dtype)
         # Matrices in the dtype of this object, like the state and the input: the products
         # are then the same with and without a CUDA graph (see graph_matmul.matmul()).
-        # These are copies: later changes to ssr_filter_data are not seen
-        self._A, self._B, self._C, self._D = (self.to_xp(m, dtype=self.dtype) for m in
+        # Own, writable copies (the properties of ssr_filter_data are read-only)
+        self._A, self._B, self._C, self._D = (self.to_xp(m, dtype=self.dtype, force_copy=True) for m in
             (ssr_filter_data.A, ssr_filter_data.B, ssr_filter_data.C, ssr_filter_data.D))
 
     @classmethod
