@@ -1,9 +1,68 @@
 from iteras import cpuArray
 from iteras.base_data_obj import BaseDataObj
-from scipy.linalg import block_diag
 from astropy.io import fits
 import numpy as np
+import scipy.sparse
 from iteras.lib import storage
+
+
+class PeriodicSparseMatrix:
+    """
+    A matrix with T phases (one value per phase for each element), stored as one
+    CSR sparsity pattern shared by all phases and one row of values per phase:
+
+    - indptr (rows + 1,), indices (nnz,): the CSR pattern, as in scipy.sparse;
+    - data (T, nnz): the values, float64.
+
+    An element is in the pattern if it is non-zero in at least one phase; it is
+    an explicit zero in the other phases. T = 1 for a time-invariant matrix.
+    """
+    def __init__(self, shape, indptr, indices, data):
+        self.shape = tuple(int(n) for n in shape)
+        self.indptr = np.asarray(indptr, dtype=np.int64)
+        self.indices = np.asarray(indices, dtype=np.int64)
+        self.data = np.asarray(data, dtype=np.float64)
+        if len(self.shape) != 2 or self.indptr.shape != (self.shape[0] + 1,):
+            raise ValueError(f"indptr must have {self.shape[0] + 1} elements for shape {self.shape}, "
+                             f"got {self.indptr.shape}")
+        if self.data.ndim != 2 or self.data.shape[1] != self.indices.size:
+            raise ValueError(f"data must have shape (T, {self.indices.size}), got {self.data.shape}")
+
+    @classmethod
+    def from_matrices(cls, matrices):
+        """From a list of T 2D matrices of equal shape (numpy, cupy or scipy.sparse), one per phase."""
+        mats = [scipy.sparse.csr_matrix(m if scipy.sparse.issparse(m) else cpuArray(m), dtype=np.float64)
+                for m in matrices]
+        shapes = {m.shape for m in mats}
+        if len(shapes) != 1:
+            raise ValueError(f"All phases must have the same shape, got {sorted(shapes)}")
+        shape = mats[0].shape
+        # Common pattern: non-zero in at least one phase (a sum of absolute values cannot cancel)
+        union = abs(mats[0])
+        for m in mats[1:]:
+            union = union + abs(m)
+        union = scipy.sparse.csr_matrix(union)
+        union.eliminate_zeros()
+        union.sort_indices()
+        rows = np.repeat(np.arange(shape[0]), np.diff(union.indptr))
+        data = np.zeros((len(mats), union.nnz))
+        if union.nnz > 0:
+            for t, m in enumerate(mats):
+                data[t] = np.asarray(m[rows, union.indices]).ravel()
+        return cls(shape, union.indptr, union.indices, data)
+
+    @property
+    def n_phases(self):
+        return self.data.shape[0]
+
+    def phase(self, t):
+        """The matrix of phase t, as a scipy.sparse CSR matrix."""
+        return scipy.sparse.csr_matrix((self.data[t], self.indices, self.indptr), shape=self.shape)
+
+    def to_dense(self, t):
+        """The matrix of phase t, as a dense numpy array."""
+        return self.phase(t).toarray()
+
 
 class SsrFilterData(BaseDataObj):
     """
@@ -61,18 +120,70 @@ class SsrFilterData(BaseDataObj):
             # Single matrix: unwrap from list
             A, B, C, D = A[0], B[0], C[0], D[0]
 
-        # A, B, C, D should now be single matrices
-        self.A = self.to_xp(A, dtype=self.dtype)
-        self.B = self.to_xp(B, dtype=self.dtype)
-        self.C = self.to_xp(C, dtype=self.dtype)
-        self.D = self.to_xp(D, dtype=self.dtype)
+        # A, B, C, D are now single matrices (dense or scipy.sparse), stored sparse
+        self._set_matrices(*(PeriodicSparseMatrix.from_matrices([m]) for m in (A, B, C, D)))
+        # This constructor describes filters with one input and one output each
+        if self.n_outputs != self.n_inputs:
+            raise ValueError(f"C must have {self.n_inputs} rows (one output per input), got {self.n_outputs}")
 
-        # Extract metadata from matrix dimensions
-        self.total_states = self.A.shape[0]
-        self.nfilter = self.B.shape[1]  # Number of inputs = number of filters
+    @classmethod
+    def from_phases(cls, A, B, C, D, target_device_idx: int=None, precision: int=None):
+        """
+        General state-space system, possibly periodic with T phases:
 
-        # Validate dimensions
+        x[k+1] = A_t x[k] + B_t u[k],  y[k] = C_t x[k'] + D_t u[k],  t = phase of step k
+
+        Parameters
+        ----------
+        A, B, C, D : 2D matrix, or list of T 2D matrices
+            Dense (numpy, cupy) or scipy.sparse matrices, one per phase. A single
+            matrix is used at all phases. Shapes: A (n, n), B (n, m), C (p, n), D (p, m).
+        """
+        items = [list(M) if isinstance(M, (list, tuple)) else [M] for M in (A, B, C, D)]
+        n_phases = max(len(item) for item in items)
+        if any(len(item) not in (1, n_phases) for item in items):
+            raise ValueError(f"A, B, C, D must have 1 or {n_phases} phases, "
+                             f"got {[len(item) for item in items]}")
+        items = [item * n_phases if len(item) == 1 else item for item in items]
+        obj = cls.__new__(cls)
+        BaseDataObj.__init__(obj, target_device_idx=target_device_idx, precision=precision)
+        obj._set_matrices(*(PeriodicSparseMatrix.from_matrices(item) for item in items))
+        return obj
+
+    def _set_matrices(self, A, B, C, D):
+        """Store the four PeriodicSparseMatrix and the dimensions of the system."""
+        self._matrices = {'A': A, 'B': B, 'C': C, 'D': D}
+        phases = {M.n_phases for M in self._matrices.values()}
+        if len(phases) != 1:
+            raise ValueError(f"A, B, C, D must have the same number of phases, got {sorted(phases)}")
+        self.n_phases = phases.pop()
+        self.total_states = A.shape[0]
+        self.n_inputs = B.shape[1]
+        self.n_outputs = C.shape[0]
+        self.nfilter = self.n_inputs
         self._validate_dimensions()
+
+    def _dense(self, name):
+        """Dense matrix of a time-invariant system, on the target device, in the object precision."""
+        if self.n_phases != 1:
+            raise ValueError(f"{name} is defined for one phase only, this system has {self.n_phases}")
+        return self.to_xp(self._matrices[name].to_dense(0), dtype=self.dtype)
+
+    @property
+    def A(self):
+        return self._dense('A')
+
+    @property
+    def B(self):
+        return self._dense('B')
+
+    @property
+    def C(self):
+        return self._dense('C')
+
+    @property
+    def D(self):
+        return self._dense('D')
 
     def _ensure_matrix_list(self, x):
         """Convert input to list of 2D numpy arrays.
@@ -193,43 +304,16 @@ class SsrFilterData(BaseDataObj):
 
     def _build_block_diagonal(self, A_list, B_list, C_list, D_list):
         """Build block-diagonal system matrices from list of individual filter matrices."""
-        nfilter = len(A_list)
-
         # Validate individual matrices
         self._validate_individual_matrices(A_list, B_list, C_list, D_list)
 
-        # Convert to numpy arrays if needed (scipy works only with numpy)
-        A_list_np = [cpuArray(A) for A in A_list]
-        B_list_np = [cpuArray(B) for B in B_list]
-        C_list_np = [cpuArray(C) for C in C_list]
-        D_list_np = [cpuArray(D) for D in D_list]
+        # Sparse block-diagonal matrices (no dense intermediate). Filter i has one input
+        # and one output, so B_i (n_i, 1) lands in column i, C_i (1, n_i) in row i and
+        # D_i (1, 1) on the diagonal.
+        def block(matrices):
+            return scipy.sparse.block_diag([cpuArray(m) for m in matrices], format='csr')
 
-        # Build block-diagonal A using scipy
-        A_block = block_diag(*A_list_np)
-
-        # Build B matrix: each filter's B goes in its state block, column i
-        total_states = A_block.shape[0]
-        B_block = np.zeros((total_states, nfilter))
-
-        state_offset = 0
-        for i, B_i in enumerate(B_list_np):
-            n_states = B_i.shape[0]
-            B_block[state_offset:state_offset+n_states, i] = B_i[:, 0]
-            state_offset += n_states
-
-        # Build C matrix: row i picks from filter i's state block
-        C_block = np.zeros((nfilter, total_states))
-
-        state_offset = 0
-        for i, C_i in enumerate(C_list_np):
-            n_states = C_i.shape[1]
-            C_block[i, state_offset:state_offset+n_states] = C_i[0, :]
-            state_offset += n_states
-
-        # Build D matrix: diagonal with each filter's feedthrough
-        D_block = np.diag([D_i[0, 0] for D_i in D_list_np])
-
-        return A_block, B_block, C_block, D_block
+        return block(A_list), block(B_list), block(C_list), block(D_list)
 
     def _validate_individual_matrices(self, A_list, B_list, C_list, D_list):
         """Validate dimensions of individual filter matrices before building block-diagonal."""
@@ -281,31 +365,17 @@ class SsrFilterData(BaseDataObj):
 
     def _validate_dimensions(self):
         """Validate that block-diagonal matrices have consistent dimensions."""
-        A_shape = self.A.shape
-        B_shape = self.B.shape
-        C_shape = self.C.shape
-        D_shape = self.D.shape
+        A_shape, B_shape, C_shape, D_shape = (self._matrices[k].shape for k in 'ABCD')
+        n, m, p = A_shape[0], B_shape[1], C_shape[0]
 
-        # Check A is square
-        if len(A_shape) != 2 or A_shape[0] != A_shape[1]:
-            raise ValueError(f"A must be square 2D matrix, got shape {A_shape}")
-
-        total_states = A_shape[0]
-
-        # Check B dimensions
-        if B_shape[0] != total_states:
-            raise ValueError(f"B first dimension {B_shape[0]} must match"
-                             f" A dimension {total_states}")
-
-        nfilter = B_shape[1]
-
-        # Check C dimensions
-        if C_shape != (nfilter, total_states):
-            raise ValueError(f"C shape {C_shape} must be ({nfilter}, {total_states})")
-
-        # Check D dimensions (diagonal matrix)
-        if D_shape != (nfilter, nfilter):
-            raise ValueError(f"D shape {D_shape} must be ({nfilter}, {nfilter})")
+        if A_shape != (n, n):
+            raise ValueError(f"A must be square, got shape {A_shape}")
+        if B_shape[0] != n:
+            raise ValueError(f"B first dimension {B_shape[0]} must match A dimension {n}")
+        if C_shape[1] != n:
+            raise ValueError(f"C second dimension {C_shape[1]} must match A dimension {n}")
+        if D_shape != (p, m):
+            raise ValueError(f"D shape {D_shape} must be ({p}, {m})")
 
     def save(self, filename):
         """Save filter data to FITS file."""
