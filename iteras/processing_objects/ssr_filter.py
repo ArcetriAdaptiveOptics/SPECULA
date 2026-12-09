@@ -1,6 +1,43 @@
+import numpy as np
+
 from iteras.processing_objects.base_filter import BaseFilter
 from iteras.data_objects.ssr_filter_data import SsrFilterData
-from iteras.lib.graph_matmul import matmul
+from iteras.lib.graph_matmul import matmul, SparseColumns
+
+
+class _MatVec:
+    """
+    y = M v for one matrix of the model, in the dtype of the filter:
+
+    - dense: graph_matmul.matmul(), as before (small or dense matrices);
+    - sparse on GPU: SparseColumns of M.T (one thread per row of M, only the stored
+      elements are read, can be captured in a CUDA graph);
+    - sparse on CPU: scipy.sparse CSR.
+    """
+    # Same threshold as SparseColumns.from_dense(): above it the dense product is faster
+    MAX_FRACTION = 0.125
+
+    def __init__(self, M, obj, sparse=None):
+        self.xp = obj.xp
+        rows, cols = M.shape
+        if sparse is None:
+            per_row = np.diff(M.indptr).max() if rows > 0 else 0
+            sparse = per_row <= self.MAX_FRACTION * cols
+        self.sparse = bool(sparse)
+        self._dense = self._columns = self._csr = None
+        if not self.sparse:
+            self._dense = obj.to_xp(M.toarray(), dtype=obj.dtype, force_copy=True)
+        elif self.xp is np:
+            self._csr = M.astype(obj.dtype)
+        else:
+            self._columns = SparseColumns.from_scipy(M.T, self.xp, dtype=obj.dtype)
+
+    def __call__(self, v):
+        if self._dense is not None:
+            return matmul(self._dense, v, self.xp)
+        if self._csr is not None:
+            return self._csr @ v
+        return self._columns.vecmat(v)
 
 
 class SsrFilter(BaseFilter):
@@ -29,6 +66,10 @@ class SsrFilter(BaseFilter):
         If False, output equation uses current state: y[k] = C*x[k] + D*u[k]
         Default (None): the value stored in ssr_filter_data (True for the filters
         built from lists, gains and integrators). A value given here overrides it.
+    sparse : bool, optional
+        Products with the matrices stored sparse (True) or dense (False). Default
+        (None): chosen for each matrix, sparse if no row has more than 1/8 of its
+        elements non-zero (e.g. the block-diagonal matrices of many modes).
     target_device_idx : int [1], optional
         Target device index
     precision : int [1], optional
@@ -38,6 +79,7 @@ class SsrFilter(BaseFilter):
                  ssr_filter_data: SsrFilterData,
                  delay: float = 0,
                  output_uses_new_state: bool = None,
+                 sparse: bool = None,
                  target_device_idx=None,
                  precision=None):
 
@@ -70,11 +112,11 @@ class SsrFilter(BaseFilter):
 
         # SSR-specific state
         self._x = self.xp.zeros(ssr_filter_data.total_states, dtype=self.dtype)
-        # Matrices in the dtype of this object, like the state and the input: the products
-        # are then the same with and without a CUDA graph (see graph_matmul.matmul()).
-        # Own, writable copies (the properties of ssr_filter_data are read-only)
-        self._A, self._B, self._C, self._D = (self.to_xp(m, dtype=self.dtype, force_copy=True) for m in
-            (ssr_filter_data.A, ssr_filter_data.B, ssr_filter_data.C, ssr_filter_data.D))
+        # Products with each matrix, in the dtype of this object like the state and the
+        # input: the products are then the same with and without a CUDA graph.
+        # Built from the sparse model, without a dense copy of large matrices
+        self._matvec = {name: _MatVec(ssr_filter_data.to_sparse(name), self, sparse)
+                        for name in 'ABCD'}
 
     @classmethod
     def input_names(cls):
@@ -85,23 +127,23 @@ class SsrFilter(BaseFilter):
         return super().output_names()
 
     def can_accelerate(self):
-        # The products use graph_matmul.matmul(), which can be captured,
-        # and the state is updated in place
+        # The products use graph_matmul.matmul() or SparseColumns, which can be
+        # captured, and the state is updated in place
         return True
 
     def trigger_code(self):
         """State-space filter computation."""
-        A, B, C, D = self._A, self._B, self._C, self._D
+        A, B, C, D = (self._matvec[name] for name in 'ABCD')
 
         # Modulated input
         u = self.delta_comm * self._gain_mod
 
         # State update
-        x_new = matmul(A, self._x, self.xp) + matmul(B, u, self.xp)
+        x_new = A(self._x) + B(u)
 
         # Output
         x_for_output = x_new if self.output_uses_new_state else self._x
-        y = matmul(C, x_for_output, self.xp) + matmul(D, u, self.xp)
+        y = C(x_for_output) + D(u)
 
         # Update state, in place: the CUDA graph of an accelerated object keeps using it
         self._x[:] = x_new

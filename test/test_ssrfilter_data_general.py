@@ -19,6 +19,8 @@ from astropy.io import fits
 from iteras.data_objects.ssr_filter_data import SsrFilterData
 from iteras.lib.periodic_sparse_matrix import PeriodicSparseMatrix
 from iteras.lib import storage
+from iteras.lib.graph_matmul import SparseColumns
+from specula import cpuArray
 
 CPU = -1
 
@@ -649,9 +651,10 @@ class TestSsrFilterChecks(unittest.TestCase):
         data = SsrFilterData(one * 2, [np.array([[0.5]])] * 2, one * 2, [np.array([[0.0]])] * 2,
                              target_device_idx=CPU, precision=0)
         filt = self.make(data, precision=0)
-        self.assertTrue(filt._A.flags.writeable)
-        filt._A[0, 0] = 7.0
-        self.assertEqual(filt._A[0, 0], 7.0)
+        A = filt._matvec['A']._dense    # 2x2 diagonal: dense product (1 of 2 elements per row)
+        self.assertTrue(A.flags.writeable)
+        A[0, 0] = 7.0
+        self.assertEqual(A[0, 0], 7.0)
         # Own copy: the data object is unchanged
         self.assertEqual(data.A[0, 0], 1.0)
 
@@ -806,3 +809,207 @@ class TestPeriodicSparseMatrixValidation(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# Products of SsrFilter with the model matrices stored sparse (SparseColumns on GPU, scipy on CPU)
+A2 = np.array([[0.9, 0.1], [-0.2, 0.7]])
+B2 = np.array([[0.5], [0.3]])
+C2 = np.array([[1.0, -0.4]])
+D2 = np.array([[0.2]])
+
+
+def coupled_filters(n_filters=200, **kwargs):
+    """n_filters identical filters of 2 coupled states, in block-diagonal matrices."""
+    return SsrFilterData([A2] * n_filters, [B2] * n_filters, [C2] * n_filters, [D2] * n_filters,
+                         **kwargs)
+
+
+def run_filter(data, inputs, target_device_idx, precision, accelerate=False, **filter_kwargs):
+    """Out_comm of an SsrFilter fed with inputs[k] (one row per step), as a float64 array."""
+    from iteras.accelerator import Accelerator
+    from iteras.data_objects.accelerator import Accelerator as AcceleratorOptions
+    from iteras.base_value import BaseValue
+    from iteras.processing_objects.ssr_filter import SsrFilter
+    dtype = np.float32 if precision == 1 else np.float64
+    xp = np if target_device_idx < 0 else specula.cp
+    inp = BaseValue(value=np.zeros(inputs.shape[1], dtype=dtype), target_device_idx=target_device_idx)
+    filt = SsrFilter(data, target_device_idx=target_device_idx, precision=precision, **filter_kwargs)
+    filt.inputs['delta_comm'].set(inp)
+    if accelerate:
+        Accelerator(AcceleratorOptions(on_error='raise')).apply([filt])
+    filt.setup()
+    out = []
+    for step, u in enumerate(inputs):
+        t = filt.seconds_to_t(0.001 * (step + 1))
+        inp.value[:] = xp.asarray(u, dtype=dtype)
+        inp.generation_time = t
+        filt.check_ready(t)
+        filt.trigger()
+        filt.post_trigger()
+        out.append(cpuArray(filt.outputs['out_comm'].value).astype(np.float64))
+    return np.array(out), filt
+
+
+def numpy_recursion(data, inputs):
+    """Independent float64 recursion x <- A x + B u, y = C x_new + D u, with dense matrices."""
+    A, B, C, D = (data.to_dense(name) for name in 'ABCD')
+    x = np.zeros(A.shape[0])
+    out = []
+    for u in inputs:
+        x = A @ x + B @ u
+        out.append(C @ x + D @ u)
+    return np.array(out)
+
+
+def cpu_and_gpu_devices():
+    """(target_device_idx, precision, rtol) to test: always CPU, GPU only if cupy is available."""
+    cases = [(CPU, 0, 1e-12), (CPU, 1, 1e-6)]
+    if specula.cp is not None:
+        cases += [(0, 0, 1e-12), (0, 1, 1e-6)]
+    return cases
+
+
+class TestSparseProducts(unittest.TestCase):
+
+    # SparseColumns.from_scipy
+
+    @staticmethod
+    def random_sparse(seed=3, shape=(30, 40), density=0.1):
+        return scipy.sparse.random(*shape, density=density, format='csr',
+                                   random_state=np.random.RandomState(seed))
+
+    def check_from_scipy(self, xp, dtype, rtol):
+        m = self.random_sparse()
+        v = np.random.default_rng(4).standard_normal(m.shape[0])
+        w = SparseColumns.from_scipy(m, xp, dtype=dtype)
+        self.assertEqual(w.w.dtype, dtype)
+        expected = v @ m.toarray()
+        y = w.vecmat(xp.asarray(v.astype(dtype)))
+        np.testing.assert_allclose(cpuArray(y), expected, rtol=rtol, atol=rtol)
+
+    def test_from_scipy_matches_vecmat_cpu(self):
+        self.check_from_scipy(np, np.float64, 1e-12)
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_from_scipy_matches_vecmat_gpu(self):
+        self.check_from_scipy(specula.cp, np.float32, 1e-5)
+
+    def test_from_scipy_default_dtype_is_that_of_m(self):
+        m = self.random_sparse().astype(np.float32)
+        self.assertEqual(SparseColumns.from_scipy(m, np).w.dtype, np.float32)
+        self.assertEqual(SparseColumns.from_scipy(m, np, dtype=np.float64).w.dtype, np.float64)
+
+    def test_from_scipy_keeps_explicit_zeros(self):
+        # Column 0 has 3 stored elements, one of them an explicit zero
+        m = scipy.sparse.csc_matrix((np.array([1.0, 0.0, 2.0, 5.0]),
+                                     np.array([0, 1, 3, 2]), np.array([0, 3, 4])), shape=(4, 2))
+        self.assertEqual(m.nnz, 4)
+        w = SparseColumns.from_scipy(m, np)
+        self.assertEqual(w.kmax, 3)
+        v = np.array([1.0, 2.0, 3.0, 4.0])
+        np.testing.assert_allclose(w.vecmat(v), v @ m.toarray(), rtol=1e-12)
+
+    def test_from_scipy_empty_matrix(self):
+        m = scipy.sparse.csr_matrix((5, 7))
+        w = SparseColumns.from_scipy(m, np)
+        self.assertEqual(w.kmax, 1)
+        np.testing.assert_array_equal(w.vecmat(np.ones(5)), np.zeros(7))
+
+    # Choice of the sparse or dense products
+
+    def test_automatic_choice_many_filters_is_sparse(self):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        filt = SsrFilter(coupled_filters(), target_device_idx=CPU, precision=0)
+        self.assertEqual({k: v.sparse for k, v in filt._matvec.items()},
+                         {'A': True, 'B': True, 'C': True, 'D': True})
+
+    def test_automatic_choice_small_systems_are_dense(self):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        legacy = SsrFilterData(A2, B2, C2, D2, target_device_idx=CPU)
+        filt = SsrFilter(legacy, target_device_idx=CPU, precision=0)
+        self.assertFalse(any(v.sparse for v in filt._matvec.values()))
+
+    def test_automatic_choice_integrator(self):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        data = SsrFilterData.from_integrator([0.5, 0.3], target_device_idx=CPU)
+        filt = SsrFilter(data, target_device_idx=CPU, precision=0)
+        # D has no stored element (zero per row <= threshold): sparse, an empty product
+        self.assertEqual({k: v.sparse for k, v in filt._matvec.items()},
+                         {'A': False, 'B': False, 'C': False, 'D': True})
+
+    def test_forced_choice(self):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        for sparse in (True, False):
+            for data in (coupled_filters(), SsrFilterData(A2, B2, C2, D2, target_device_idx=CPU)):
+                with self.subTest(sparse=sparse, total_states=data.total_states):
+                    filt = SsrFilter(data, sparse=sparse, target_device_idx=CPU, precision=0)
+                    self.assertTrue(all(v.sparse is sparse for v in filt._matvec.values()))
+
+    # Sparse = dense
+
+    def test_sparse_equals_dense_and_numpy(self):
+        data = coupled_filters(target_device_idx=CPU)
+        inputs = np.random.default_rng(11).standard_normal((8, 200))
+        expected = numpy_recursion(data, inputs)
+        for device, precision, rtol in cpu_and_gpu_devices():
+            with self.subTest(device=device, precision=precision):
+                data = coupled_filters(target_device_idx=device, precision=precision)
+                dense, _ = run_filter(data, inputs, device, precision, sparse=False)
+                sparse, filt = run_filter(data, inputs, device, precision, sparse=True)
+                self.assertTrue(all(v.sparse for v in filt._matvec.values()))
+                np.testing.assert_allclose(sparse, dense, rtol=rtol, atol=rtol)
+                np.testing.assert_allclose(sparse, expected, rtol=1e-6, atol=1e-6)
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_sparse_in_cuda_graph(self):
+        data = coupled_filters(target_device_idx=0, precision=1)
+        inputs = np.random.default_rng(12).standard_normal((8, 200))
+        ref, _ = run_filter(data, inputs, 0, 1, sparse=None)
+        with self.assertNoLogs('iteras.accelerator', level='WARNING'):
+            out, filt = run_filter(data, inputs, 0, 1, accelerate=True, sparse=None)
+        self.assertEqual(filt._accel.status, 'accelerated')
+        self.assertTrue(all(v.sparse for v in filt._matvec.values()))
+        np.testing.assert_allclose(out, ref, rtol=1e-6, atol=1e-6)
+
+    def test_mimo_sparse(self):
+        # 40 states, 2 inputs, 3 outputs; B has one non-zero per row: with sparse=None it is
+        # dense (1 > 0.125 * 2), so sparse=True is forced to exercise it
+        n = 40
+        rng = np.random.default_rng(13)
+        A = 0.5 * np.eye(n) + 0.1 * np.eye(n, k=1)
+        B = np.zeros((n, 2))
+        B[np.arange(n), np.arange(n) % 2] = rng.standard_normal(n)
+        C = np.zeros((3, n))
+        C[np.arange(3), [0, 17, 39]] = 1.0
+        D = rng.standard_normal((3, 2))
+        data = SsrFilterData.from_phases(A, B, C, D, output_uses_new_state=True, target_device_idx=CPU)
+        inputs = rng.standard_normal((6, 2))
+        dense, fd = run_filter(data, inputs, CPU, 0, sparse=False)
+        sparse, fs = run_filter(data, inputs, CPU, 0, sparse=True)
+        self.assertEqual(sparse.shape, (6, 3))
+        self.assertFalse(any(v.sparse for v in fd._matvec.values()))
+        self.assertTrue(all(v.sparse for v in fs._matvec.values()))
+        self.assertFalse(run_filter(data, inputs, CPU, 0)[1]._matvec['B'].sparse)
+        np.testing.assert_allclose(sparse, dense, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(sparse, numpy_recursion(data, inputs), rtol=1e-12, atol=1e-12)
+
+    def test_zero_state_system(self):
+        D = np.array([[1.0, 2.0], [3.0, 4.0]])
+        data = SsrFilterData.from_phases(np.zeros((0, 0)), np.zeros((0, 2)), np.zeros((2, 0)), D,
+                                         target_device_idx=CPU)
+        inputs = np.random.default_rng(14).standard_normal((4, 2))
+        for sparse in (True, False):
+            with self.subTest(sparse=sparse):
+                out, _ = run_filter(data, inputs, CPU, 0, sparse=sparse)
+                np.testing.assert_allclose(out, inputs @ D.T, rtol=1e-12, atol=1e-12)
+
+    def test_large_system_is_sparse_and_fast(self):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        data = SsrFilterData(*chain_filters(1000), target_device_idx=CPU)
+        t0 = time.perf_counter()
+        filt = SsrFilter(data, sparse=None, target_device_idx=CPU, precision=0)
+        self.assertLess(time.perf_counter() - t0, 1.0)
+        self.assertTrue(all(v.sparse for v in filt._matvec.values()))
+        out, _ = run_filter(data, np.ones((3, 1000)), CPU, 0)
+        self.assertEqual(out.shape, (3, 1000))
+        self.assertTrue(np.all(np.isfinite(out)))
