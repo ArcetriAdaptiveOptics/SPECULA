@@ -617,10 +617,8 @@ class TestSsrFilterChecks(unittest.TestCase):
         with_command = SsrFilterData.from_phases(0.5 * I, np.ones((1, 2)), I, np.zeros((1, 2)),
                                                  sensor_inputs=[1], command_inputs=1,
                                                  target_device_idx=CPU)
-        three_out = SsrFilterData.from_phases(0.5 * np.eye(2), np.ones((2, 2)), np.ones((3, 2)),
-                                              np.zeros((3, 2)), target_device_idx=CPU)
         for name, data in (('periodic', periodic), ('two sensors', two_sensors),
-                           ('command input', with_command), ('3 outputs, 2 inputs', three_out)):
+                           ('command input', with_command)):
             with self.subTest(name):
                 with self.assertRaises(ValueError):
                     self.make(data)
@@ -656,6 +654,124 @@ class TestSsrFilterChecks(unittest.TestCase):
         self.assertEqual(filt._A[0, 0], 7.0)
         # Own copy: the data object is unchanged
         self.assertEqual(data.A[0, 0], 1.0)
+
+
+class TestMimoFilter(unittest.TestCase):
+    """SsrFilter with n_outputs != n_inputs: u has 2 elements, y and out_comm 3."""
+
+    K = np.array([[1.0, 2.0], [0.0, 1.0], [3.0, -1.0]])
+    D = np.array([[1.0, 0.5], [0.0, -2.0], [3.0, 1.0]])
+    U = np.array([0.5, -1.0])
+
+    def integrator(self, **kwargs):
+        data = SsrFilterData.from_phases(np.eye(3), self.K, np.eye(3), np.zeros((3, 2)),
+                                         output_uses_new_state=kwargs.pop('data_new_state', True),
+                                         target_device_idx=CPU)
+        return data
+
+    @staticmethod
+    def drive(filt, inputs, gain_mod=None):
+        """Feed inputs[k] at step k = 1, 2, ...; return out_comm and out_comm_no_delay, one row per step."""
+        from iteras.base_value import BaseValue
+        inp = BaseValue(value=np.zeros(len(inputs[0])), target_device_idx=CPU)
+        filt.inputs['delta_comm'].set(inp)
+        if gain_mod is not None:
+            gm = BaseValue(value=np.atleast_1d(np.asarray(gain_mod, dtype=float)), target_device_idx=CPU)
+            filt.inputs['gain_mod'].set(gm)
+        filt.setup()
+        out, out_no_delay = [], []
+        for k, u in enumerate(inputs, start=1):
+            inp.value = np.asarray(u, dtype=float).copy()
+            inp.generation_time = k
+            if gain_mod is not None:
+                gm.generation_time = k
+            filt.check_ready(k)
+            filt.trigger()
+            filt.post_trigger()
+            out.append(np.array(filt.out_comm.value))
+            out_no_delay.append(np.array(filt.out_comm_no_delay.value))
+        return np.array(out), np.array(out_no_delay)
+
+    def make(self, data, **kwargs):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        return SsrFilter(data, target_device_idx=CPU, precision=0, **kwargs)
+
+    def test_sizes(self):
+        filt = self.make(self.integrator())
+        self.assertEqual(filt.out_comm.value.shape, (3,))
+        self.assertEqual(filt.out_comm_no_delay.value.shape, (3,))
+        self.assertEqual(filt.output_buffer.shape[0], 3)
+        out, out_nd = self.drive(filt, [self.U])
+        self.assertEqual(out.shape, (1, 3))
+        self.assertEqual(filt.delta_comm.shape, (2,))
+        self.assertEqual(filt._gain_mod.shape, (2,))
+
+    def test_integrator_new_state(self):
+        out, out_nd = self.drive(self.make(self.integrator(), output_uses_new_state=True), [self.U] * 4)
+        expected = np.array([k * self.K @ self.U for k in range(1, 5)])
+        np.testing.assert_allclose(out, expected, atol=1e-14)
+        np.testing.assert_allclose(out_nd, expected, atol=1e-14)
+
+    def test_integrator_old_state(self):
+        filt = self.make(self.integrator(data_new_state=False), output_uses_new_state=False)
+        out, _ = self.drive(filt, [self.U] * 4)
+        expected = np.array([(k - 1) * self.K @ self.U for k in range(1, 5)])
+        np.testing.assert_allclose(out, expected, atol=1e-14)
+
+    def test_static_gain_follows_input(self):
+        data = SsrFilterData.from_phases(np.zeros((0, 0)), np.zeros((0, 2)), np.zeros((3, 0)),
+                                         self.D, target_device_idx=CPU)
+        inputs = [[0.5, -1.0], [2.0, 0.0], [-1.0, 3.0], [0.0, 0.0]]
+        out, _ = self.drive(self.make(data), inputs)
+        np.testing.assert_allclose(out, np.array(inputs) @ self.D.T, atol=1e-14)
+
+    def test_integer_delay(self):
+        out, out_nd = self.drive(self.make(self.integrator(), delay=2), [self.U] * 5)
+        direct = np.array([k * self.K @ self.U for k in range(1, 6)])
+        np.testing.assert_allclose(out_nd, direct, atol=1e-14)
+        np.testing.assert_array_equal(out[:2], 0)
+        for k in range(3, 6):
+            np.testing.assert_allclose(out[k - 1], (k - 2) * self.K @ self.U, atol=1e-14)
+
+    def test_gain_mod_acts_on_inputs(self):
+        out, _ = self.drive(self.make(self.integrator()), [self.U], gain_mod=[2.0, 0.0])
+        np.testing.assert_allclose(out[0], self.K @ (np.array([2.0, 0.0]) * self.U), atol=1e-14)
+
+    def test_scalar_gain_mod(self):
+        out, _ = self.drive(self.make(self.integrator()), [self.U], gain_mod=0.5)
+        np.testing.assert_allclose(out[0], 0.5 * self.K @ self.U, atol=1e-14)
+
+    def test_gain_mod_of_output_size_rejected(self):
+        with self.assertRaisesRegex(ValueError, '2 inputs'):
+            self.drive(self.make(self.integrator()), [self.U], gain_mod=[1.0, 1.0, 1.0])
+
+    def test_delta_comm_of_output_size_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'delta_comm has size 3.*2 inputs'):
+            self.drive(self.make(self.integrator()), [[1.0, 2.0, 3.0]])
+
+    def test_square_filter_equals_explicit_recursion(self):
+        gain, ff = np.array([0.5, 0.3]), np.array([0.9, 1.0])
+        filt = self.make(SsrFilterData.from_integrator(gain, ff, target_device_idx=CPU))
+        rng = np.random.default_rng(0)
+        inputs = rng.standard_normal((5, 2))
+        out, _ = self.drive(filt, inputs)
+        x, expected = np.zeros(2), []
+        for u in inputs:
+            x = ff * x + gain * u
+            expected.append(x.copy())
+        np.testing.assert_allclose(out, expected, atol=1e-14)
+
+    def test_square_filter_equals_iir_integrator(self):
+        from iteras.processing_objects.iir_filter import IirFilter
+        from iteras.data_objects.iir_filter_data import IirFilterData
+        gain = 0.5
+        rng = np.random.default_rng(1)
+        inputs = rng.standard_normal((5, 2))
+        iir_data = IirFilterData(ordnum=[2, 2], ordden=[2, 2], num=[[0.0, gain]] * 2,
+                                 den=[[-1.0, 1.0]] * 2, target_device_idx=CPU)
+        iir = IirFilter(iir_data, target_device_idx=CPU, precision=0)
+        ssr = self.make(SsrFilterData.from_integrator([gain, gain], target_device_idx=CPU))
+        np.testing.assert_allclose(self.drive(ssr, inputs)[0], self.drive(iir, inputs)[0], atol=1e-14)
 
 
 class TestPeriodicSparseMatrixValidation(unittest.TestCase):

@@ -15,11 +15,13 @@ class SsrFilter(BaseFilter):
     where x[k'] is either x[k] or x[k+1] depending on output_uses_new_state parameter.
     
     All filters are handled simultaneously with single matrix operations.
+    u (delta_comm, multiplied by gain_mod) has the n_inputs of the model, y
+    (out_comm) its n_outputs: they differ for a multi-input, multi-output system.
     
     Parameters
     ----------
     ssr_filter_data : SsrFilterData
-        State-space matrices (A, B, C, D) in block-diagonal form
+        State-space model (A, B, C, D)
     delay : float [1], optional
         Output delay in frames (default: 0)
     output_uses_new_state : bool, optional
@@ -39,8 +41,8 @@ class SsrFilter(BaseFilter):
                  target_device_idx=None,
                  precision=None):
 
-        # Systems this object cannot run yet (periodic, multi-sensor, with the
-        # applied command as input, or with outputs that are not one per input)
+        # Systems this object cannot run yet (periodic, multi-sensor, or with the
+        # applied command as input)
         d = ssr_filter_data
         if d.n_phases != 1:
             raise ValueError(f"SsrFilter supports time-invariant systems only, "
@@ -48,15 +50,13 @@ class SsrFilter(BaseFilter):
         if d.n_sensors != 1 or d.command_inputs != 0:
             raise ValueError(f"SsrFilter supports one sensor input block and no command input, "
                              f"got sensor_inputs={d.sensor_inputs}, command_inputs={d.command_inputs}")
-        if d.n_outputs != d.n_inputs:
-            raise ValueError(f"SsrFilter needs as many outputs as inputs, "
-                             f"got {d.n_outputs} outputs and {d.n_inputs} inputs")
 
         self.ssr_filter_data = ssr_filter_data
 
         super().__init__(
-            nfilter=ssr_filter_data.nfilter,
+            nfilter=ssr_filter_data.n_outputs,
             delay=delay,
+            n_inputs=ssr_filter_data.n_inputs,
             target_device_idx=target_device_idx,
             precision=precision)
 
