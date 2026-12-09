@@ -17,6 +17,8 @@ Entries are short; the PR linked to each one has the details.
 
 ### Interface changes
 
+- `SsrFilterData`: general multi-input, multi-output and periodic (T phases) state-space systems, stored sparse in float64; new `from_phases()` (input blocks per sensor and for the applied command, sensor schedule, `output_uses_new_state` stored with the model), `to_sparse()` / `to_dense()`, eigenvalues and stability block by block, with the monodromy matrix for T > 1. Files are saved in format version 2 (version-1 files are still read). `A`, `B`, `C`, `D` now return read-only numpy float64 arrays, for T = 1 only (#xxx)
+- `SsrFilter`: `output_uses_new_state` is taken from `SsrFilterData` by default (a different explicit value gives a warning); periodic, multi-sensor and applied-command systems are rejected until the filter can run them (#xxx)
 - `display_mcao_geom`: new `central_obstruction_ratio`, to draw the GS patches as annuli (#941)
 - Filters with a fractional `delay` raise an error if their input is not refreshed at every time step (they would mix two sensor frames): use an integer `delay` and `DelayLine`; `control_ref` of `params_morfeo_full.yml` now has `delay: 0` (#932)
 - Requires SynIM 2.1.0 (was 1.3.0): SynIM interaction matrices of rotated or magnified components now use the same pixel-centre convention as `Interp2D` (#877) (#926)
