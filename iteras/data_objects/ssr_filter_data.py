@@ -3,6 +3,7 @@ from iteras.base_data_obj import BaseDataObj
 from astropy.io import fits
 import numpy as np
 import scipy.sparse
+import scipy.sparse.csgraph
 from iteras.lib import storage
 
 
@@ -635,11 +636,51 @@ class SsrFilterData(BaseDataObj):
         return SsrFilterData(A_list, B_list, C_list, D_list,
                            target_device_idx=target_device_idx)
 
+    def state_blocks(self):
+        """
+        Blocks of states that evolve together: the strongly connected components of the
+        graph of the union of the A_t patterns (an edge j -> i where state j enters state i
+        at some phase). In an order of the states that respects the edges between blocks,
+        every A_t is block-triangular with these diagonal blocks.
+
+        Returns
+        -------
+        list of ndarray
+            State indices of each block (order not specified).
+        """
+        A = self._matrices['A']
+        pattern = scipy.sparse.csr_matrix((np.ones(A.indices.size), A.indices, A.indptr), shape=A.shape)
+        n_blocks, labels = scipy.sparse.csgraph.connected_components(pattern, directed=True,
+                                                                     connection='strong')
+        order = np.argsort(labels, kind='stable')
+        splits = np.flatnonzero(np.diff(labels[order])) + 1
+        return np.split(order, splits)
+
     def get_eigenvalues(self):
-        """Get eigenvalues of A matrix for stability analysis."""
-        return np.linalg.eigvals(cpuArray(self.A))
+        """
+        Eigenvalues of the monodromy matrix Phi = A_{T-1} ... A_1 A_0, the evolution of the
+        state over one period without input (Phi = A if T = 1).
+
+        Computed block by block (see state_blocks()): Phi is block-triangular, and its
+        diagonal block b is A_{T-1}[b, b] ... A_0[b, b]. For T > 1 these are multipliers per
+        period: the equivalent per step is lambda ** (1 / T).
+
+        Returns
+        -------
+        ndarray, complex128
+            The total_states eigenvalues, block by block (order not specified).
+        """
+        A = self._matrices['A']
+        phases = [A.phase(t) for t in range(self.n_phases)]
+        eigenvalues = []
+        for block in self.state_blocks():
+            phi = np.eye(block.size)
+            for A_t in phases:
+                phi = A_t[block][:, block].toarray() @ phi
+            eigenvalues.append(np.linalg.eigvals(phi))
+        return np.concatenate(eigenvalues).astype(np.complex128)
 
     def is_stable(self):
-        """Check stability: all eigenvalues must be inside unit circle."""
+        """Asymptotic stability: all eigenvalues of the monodromy matrix strictly inside the unit circle."""
         eigenvalues = self.get_eigenvalues()
         return bool(np.all(np.abs(eigenvalues) < 1.0))

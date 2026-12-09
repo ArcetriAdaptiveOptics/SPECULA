@@ -93,14 +93,15 @@ One commit per step, each tested:
    with `scipy.sparse.block_diag` (no dense intermediate); general constructor from T sets of
    (A, B, C, D), dense or sparse.
 2. Metadata: `output_uses_new_state`, input blocks, sensor schedule. No state-block metadata:
-   step 5 finds the blocks from the pattern of A (connected components over all phases).
+   step 5 finds the blocks from the pattern of A (strongly connected components over all phases).
    Design functions must write exact zeros in the B, D columns of a sensor not refreshed.
 3. `to_dense`, `to_sparse`, compatibility properties; `SsrFilter` reads `output_uses_new_state`
    from the model (its argument becomes None = inherit) and rejects T > 1 or several input blocks
    until PR 2. An explicit `output_uses_new_state` given to `SsrFilter` overrides the model, with a warning
    if different; the compatibility properties are read-only.
 4. Save / restore, `VERSION = 2`, four formats; version-1 files readable.
-5. Block-wise eigenvalues and stability; monodromy for T > 1.
+5. Block-wise eigenvalues and stability: strongly connected components of the union pattern
+   of A (Phi block-triangular, exact); monodromy Phi = A_{T-1} ... A_0 for T > 1; strict |lambda| < 1.
 6. Docstring with the contracts above (timing parts marked provisional until PR 2).
 7. Tests: current ones unchanged; sparse constructors = old dense ones; round trip in the four
    formats; version-1 file; 1000 modes x 20 states built in a few MB; periodic stability (each
