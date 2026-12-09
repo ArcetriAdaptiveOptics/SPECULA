@@ -75,10 +75,15 @@ class SsrFilterData(BaseDataObj):
                  C,
                  D,
                  n_modes=None,
+                 output_uses_new_state: bool=True,
                  target_device_idx: int=None,
                  precision: int=None):
         """
         :class:`~iteras.data_objects.ssr_filter_data.SsrFilterData`
+
+        Filters with one input and one output each, combined in block-diagonal
+        matrices. For a general (multi-input, multi-output, periodic) system,
+        use :meth:`from_phases`.
         
         Note
         ----
@@ -88,8 +93,8 @@ class SsrFilterData(BaseDataObj):
         x[k+1] = A*x[k] + B*u[k]
         y[k]   = C*x[k'] + D*u[k]
 
-        where x[k'] is either x[k] or x[k+1] depending on output_uses_new_state argument
-        of SsrFilter class.
+        where x[k'] is x[k+1] if output_uses_new_state is True (the default here, as
+        for a discrete integrator), x[k] otherwise.
         
         All filters are combined into single block-diagonal matrices:
         - A: block-diagonal state transition matrix (total_states x total_states)
@@ -125,9 +130,16 @@ class SsrFilterData(BaseDataObj):
         # This constructor describes filters with one input and one output each
         if self.n_outputs != self.n_inputs:
             raise ValueError(f"C must have {self.n_inputs} rows (one output per input), got {self.n_outputs}")
+        self._set_inputs(output_uses_new_state, sensor_inputs=None, command_inputs=0, sensor_schedule=None)
 
     @classmethod
-    def from_phases(cls, A, B, C, D, target_device_idx: int=None, precision: int=None):
+    def from_phases(cls, A, B, C, D,
+                    output_uses_new_state: bool=False,
+                    sensor_inputs=None,
+                    command_inputs: int=0,
+                    sensor_schedule=None,
+                    target_device_idx: int=None,
+                    precision: int=None):
         """
         General state-space system, possibly periodic with T phases:
 
@@ -138,6 +150,19 @@ class SsrFilterData(BaseDataObj):
         A, B, C, D : 2D matrix, or list of T 2D matrices
             Dense (numpy, cupy) or scipy.sparse matrices, one per phase. A single
             matrix is used at all phases. Shapes: A (n, n), B (n, m), C (p, n), D (p, m).
+        output_uses_new_state : bool
+            x[k'] = x[k+1] if True, x[k] if False (default: the standard form
+            y[k] = C x[k] + D u[k], used by Kalman and LQG design).
+        sensor_inputs : list of int, optional
+            Size of the input block of each sensor. The input vector is
+            u = [sensor 0, sensor 1, ..., applied command]. Default: one sensor
+            with all the inputs that are not command inputs.
+        command_inputs : int
+            Size of the last input block, the command actually applied (e.g. after
+            clipping), for controllers that need it. Default: 0 (none).
+        sensor_schedule : array_like of bool, (T, n_sensors), optional
+            True where a sensor is refreshed at a phase. B_t and D_t must be zero
+            in the columns of a sensor not refreshed at phase t. Default: all True.
         """
         items = [list(M) if isinstance(M, (list, tuple)) else [M] for M in (A, B, C, D)]
         n_phases = max(len(item) for item in items)
@@ -148,7 +173,43 @@ class SsrFilterData(BaseDataObj):
         obj = cls.__new__(cls)
         BaseDataObj.__init__(obj, target_device_idx=target_device_idx, precision=precision)
         obj._set_matrices(*(PeriodicSparseMatrix.from_matrices(item) for item in items))
+        obj._set_inputs(output_uses_new_state, sensor_inputs, command_inputs, sensor_schedule)
         return obj
+
+    def _set_inputs(self, output_uses_new_state, sensor_inputs, command_inputs, sensor_schedule):
+        """Store the output convention, the input blocks and the sensor schedule, and check them."""
+        self.output_uses_new_state = bool(output_uses_new_state)
+        command_inputs = int(command_inputs)
+        if command_inputs < 0 or command_inputs > self.n_inputs:
+            raise ValueError(f"command_inputs must be between 0 and {self.n_inputs}, got {command_inputs}")
+        if sensor_inputs is None:
+            sensor_inputs = [self.n_inputs - command_inputs]
+        sensor_inputs = [int(n) for n in np.atleast_1d(sensor_inputs)]
+        if min(sensor_inputs) < 0 or sum(sensor_inputs) + command_inputs != self.n_inputs:
+            raise ValueError(f"sensor_inputs {sensor_inputs} plus command_inputs {command_inputs} "
+                             f"must add up to the {self.n_inputs} columns of B")
+        self.sensor_inputs = sensor_inputs
+        self.command_inputs = command_inputs
+        self.n_sensors = len(sensor_inputs)
+
+        shape = (self.n_phases, self.n_sensors)
+        if sensor_schedule is None:
+            sensor_schedule = np.ones(shape, dtype=bool)
+        sensor_schedule = np.asarray(cpuArray(sensor_schedule), dtype=bool)
+        if sensor_schedule.shape != shape:
+            raise ValueError(f"sensor_schedule must have shape {shape} (phases, sensors), "
+                             f"got {sensor_schedule.shape}")
+        self.sensor_schedule = sensor_schedule
+
+        # A sensor not refreshed at a phase must not enter the state or the output
+        starts = np.concatenate(([0], np.cumsum(sensor_inputs)))
+        for name in ('B', 'D'):
+            M = self._matrices[name]
+            for t, s in zip(*np.nonzero(~sensor_schedule)):
+                in_block = (M.indices >= starts[s]) & (M.indices < starts[s + 1])
+                if np.any(M.data[t, in_block] != 0):
+                    raise ValueError(f"{name} has non-zero columns for sensor {s} at phase {t}, "
+                                     f"where the sensor schedule says it is not refreshed")
 
     def _set_matrices(self, A, B, C, D):
         """Store the four PeriodicSparseMatrix and the dimensions of the system."""
