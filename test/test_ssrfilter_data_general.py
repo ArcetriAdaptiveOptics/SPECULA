@@ -1113,12 +1113,12 @@ class TestMultiSensor(unittest.TestCase):
         # One element for two sensors
         filt = self.make(self.two_sensor_data())
         filt.inputs['delta_comm_list'].set([value(3)])
-        with self.assertRaisesRegex(ValueError, 'delta_comm_list has 1 inputs'):
+        with self.assertRaisesRegex(ValueError, 'delta_comm_list has 1 input'):
             filt.setup()
         # Too many elements
         filt = self.make(self.two_sensor_data())
         filt.inputs['delta_comm_list'].set([value(1), value(1), value(1)])
-        with self.assertRaisesRegex(ValueError, 'delta_comm_list has 3 inputs'):
+        with self.assertRaisesRegex(ValueError, 'delta_comm_list has 3 input'):
             filt.setup()
 
     def test_wrong_size_of_slow_input(self):
