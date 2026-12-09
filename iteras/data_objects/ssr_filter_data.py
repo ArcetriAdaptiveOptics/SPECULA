@@ -224,12 +224,36 @@ class SsrFilterData(BaseDataObj):
         self.nfilter = self.n_inputs
         self._validate_dimensions()
 
-    def _dense(self, name):
-        """Dense matrix of a time-invariant system, on the target device, in the object precision."""
-        if self.n_phases != 1:
-            raise ValueError(f"{name} is defined for one phase only, this system has {self.n_phases}")
-        return self.to_xp(self._matrices[name].to_dense(0), dtype=self.dtype)
+    def to_sparse(self, name, phase=0):
+        """
+        One of the system matrices at one phase, as a scipy.sparse CSR matrix (float64).
 
+        Parameters
+        ----------
+        name : str
+            'A', 'B', 'C' or 'D'.
+        phase : int
+            Phase index, 0 <= phase < n_phases.
+        """
+        if name not in self._matrices:
+            raise ValueError(f"name must be one of {list(self._matrices)}, got {name!r}")
+        if not 0 <= phase < self.n_phases:
+            raise ValueError(f"phase must be between 0 and {self.n_phases - 1}, got {phase}")
+        return self._matrices[name].phase(phase)
+
+    def to_dense(self, name, phase=0):
+        """Like :meth:`to_sparse`, as a dense numpy float64 array. Can be large."""
+        return self.to_sparse(name, phase).toarray()
+
+    def _dense(self, name):
+        """Dense matrix of a time-invariant system (compatibility properties A, B, C, D)."""
+        if self.n_phases != 1:
+            raise ValueError(f"{name} is defined for a system with one phase, this one has "
+                             f"{self.n_phases}: use to_dense({name!r}, phase) or to_sparse()")
+        return self.to_dense(name)
+
+    # Dense numpy float64 matrices of a time-invariant system, for compatibility.
+    # For large or periodic systems, use to_sparse() / to_dense().
     @property
     def A(self):
         return self._dense('A')

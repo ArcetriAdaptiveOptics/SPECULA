@@ -92,10 +92,12 @@ One commit per step, each tested:
 1. Internal representation: CSR pattern + data (T, nnz), float64; existing constructors build it
    with `scipy.sparse.block_diag` (no dense intermediate); general constructor from T sets of
    (A, B, C, D), dense or sparse.
-2. Metadata: `output_uses_new_state`, input blocks, sensor schedule, state blocks.
+2. Metadata: `output_uses_new_state`, input blocks, sensor schedule. No state-block metadata:
+   step 5 finds the blocks from the pattern of A (connected components over all phases).
+   Design functions must write exact zeros in the B, D columns of a sensor not refreshed.
 3. `to_dense`, `to_sparse`, compatibility properties; `SsrFilter` reads `output_uses_new_state`
    from the model (its argument becomes None = inherit) and rejects T > 1 or several input blocks
-   until PR 2.
+   until PR 2. An explicit `output_uses_new_state` given to `SsrFilter` overrides the model.
 4. Save / restore, `VERSION = 2`, four formats; version-1 files readable.
 5. Block-wise eigenvalues and stability; monodromy for T > 1.
 6. Docstring with the contracts above (timing parts marked provisional until PR 2).
