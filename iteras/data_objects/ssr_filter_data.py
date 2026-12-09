@@ -71,8 +71,74 @@ class PeriodicSparseMatrix:
 
 class SsrFilterData(BaseDataObj):
     """
-    State Space Representation Filter Data data object.
-    This class stores discrete-time state-space filter coefficients.
+    Discrete-time linear state-space system, run by
+    :class:`~iteras.processing_objects.ssr_filter.SsrFilter`.
+
+    Notes
+    -----
+    **Model.** One multi-input, multi-output system for all the controlled modes, possibly
+    periodic with T phases (T = 1: time-invariant)::
+
+        x[k+1] = A_t x[k] + B_t u[k]
+        y[k]   = C_t x[k'] + D_t u[k],      t = phase of step k
+
+    with x[k'] = x[k+1] if ``output_uses_new_state`` is True, x[k] otherwise.
+    Shapes: A (n, n), B (n, m), C (p, n), D (p, m).
+
+    - Independent modes give block-diagonal matrices. The matrices are stored
+      sparse, so N modes with n states each cost O(N n^2), not O((N n)^2);
+      coupled modes only add non-zeros.
+    - The matrices are float64 here (design, storage, eigenvalues);
+      ``SsrFilter`` converts them to its own precision.
+    - ``output_uses_new_state`` belongs to the model: the same matrices give
+      different filters with the two conventions. It is True for the filters
+      built from lists, :meth:`from_gain`, :meth:`from_integrator` and version-1
+      files (an integrator outputs its updated state), and False by default in
+      :meth:`from_phases` (the standard form of Kalman and LQG design).
+
+    **Inputs.** u = [sensor 0, sensor 1, ..., applied command], by blocks:
+
+    - ``sensor_inputs``: the size of the block of each sensor (e.g. the slopes
+      or modes of one WFS);
+    - ``command_inputs``: the size of the last block, the command actually
+      applied (after clipping downstream), for controllers whose state
+      estimate must follow it. 0 if not used. Not multiplied by ``gain_mod``.
+    - ``sensor_schedule`` (T, n_sensors): True where a sensor delivers a new
+      measurement at a phase, e.g. a WFS at a lower rate refreshed every T
+      steps. B_t and D_t must have exact zeros in the columns of a sensor not
+      refreshed at phase t (design functions must write them as zeros).
+
+    **Phases and stability.** Phase t = k mod T, with k counted in loop steps. Stability is decided by
+    the eigenvalues of the monodromy matrix A_{T-1} ... A_1 A_0, not of each
+    A_t (see :meth:`get_eigenvalues`).
+
+    **Timing contract** (provisional until SsrFilter runs the general case):
+
+    - Delays. With an integrating WFS and an integer ``SsrFilter`` delay d
+      (counted in filter triggers, i.e. sensor frames), the command-to-measurement
+      model of the loop is z^-(d+1) frames: one frame of WFS integration, the
+      DM updated at the start of an exposure. A model that already contains
+      delay states in A must be run with d = 0, otherwise the delay is counted
+      twice. A fractional d interpolates two consecutive commands, as the mean
+      seen by the WFS; the science path also sees the difference between them
+      (intra-frame ripple), which this model does not include.
+    - Applied command. Connected with ``:-1``, it is at step k the command
+      applied at step k-1. ``DM.out_clipped_command`` is in actuator space when
+      the DM has an ``m2c`` matrix: a modal controller needs it projected on
+      its modes (``SoftLimiter.out_comm`` is already modal).
+    - Phase of the first step, and how the sensors refreshed at a step are
+      matched to ``sensor_schedule``: defined by ``SsrFilter``, not stored here.
+
+    **Construction:**
+
+    - ``SsrFilterData(A, B, C, D, n_modes=None)``: filters with one input and one
+      output each, combined in block-diagonal matrices;
+    - :meth:`from_gain`, :meth:`from_integrator`: common cases of the above;
+    - :meth:`from_phases`: general (MIMO, periodic) system, from dense or sparse
+      matrices.
+
+    Access: :meth:`to_sparse` and :meth:`to_dense` for any phase; the properties
+    ``A``, ``B``, ``C``, ``D`` (dense, read-only, T = 1 only) for compatibility.
     """
     def __init__(self,
                  A,

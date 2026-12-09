@@ -30,8 +30,8 @@ We committed to this in the review: link the PR(s) in #943.
     matrices have no meaning without it. True for `from_integrator`, `from_gain` and version-1
     files (current behaviour, current tests unchanged); False by default for the general
     constructor (standard form, used by Kalman / LQG design);
-  - input block sizes; sensor schedule (T, n_sensors) as booleans; optionally the state block
-    sizes (block-wise eigenvalues and stability).
+  - input block sizes; sensor schedule (T, n_sensors) as booleans. State blocks are not stored:
+    they are the strongly connected components of the pattern of A.
 - float64 in the data object (design, storage, eigenvalues); `SsrFilter` casts to its own
   precision.
 - Stability of a periodic system: eigenvalues of the monodromy matrix A_{T-1} ... A_1 A_0, not of
@@ -48,7 +48,7 @@ We committed to this in the review: link the PR(s) in #943.
   `M_indptr` (rows + 1), `M_indices` (nnz), `M_data` (T, nnz), float64. An element non-zero in at
   least one phase is in the pattern; explicit zeros in the other phases.
 - Header: `VERSION = 2`, T, number of states and outputs, `output_uses_new_state`. Arrays: input
-  block sizes, sensor schedule, optional state block sizes.
+  block sizes, sensor schedule.
 - No GPU layout (ELLPACK, `kmax`) on disk: it is built at load time.
 - Version-1 files (dense) are read as T = 1, `output_uses_new_state = True`.
 
