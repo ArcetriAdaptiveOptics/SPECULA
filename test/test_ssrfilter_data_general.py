@@ -16,7 +16,8 @@ import scipy.linalg
 import scipy.sparse
 from astropy.io import fits
 
-from iteras.data_objects.ssr_filter_data import SsrFilterData, PeriodicSparseMatrix
+from iteras.data_objects.ssr_filter_data import SsrFilterData
+from iteras.lib.periodic_sparse_matrix import PeriodicSparseMatrix
 from iteras.lib import storage
 
 CPU = -1
