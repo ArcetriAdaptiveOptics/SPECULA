@@ -486,7 +486,7 @@ class SsrFilterData(BaseDataObj):
         """
         Save the system to a file (FITS, npz, npy or HDF5, from the extension).
 
-        Header: VERSION, NPHASES, NSTATES, NINPUTS, NOUTPUTS, OUTNEW (output_uses_new_state),
+        Header: VERSION, NPHASES, NSTATES, NINPUTS, NOUTPUTS, NFILTER (= NINPUTS), OUTNEW (output_uses_new_state),
         CMDINPUT (command_inputs). Arrays: m_indptr, m_indices, m_data for m = a, b, c, d;
         sensor_inputs (n_sensors,); sensor_schedule (T, n_sensors), uint8.
         """
@@ -496,6 +496,7 @@ class SsrFilterData(BaseDataObj):
         hdr['NSTATES'] = self.total_states
         hdr['NINPUTS'] = self.n_inputs
         hdr['NOUTPUTS'] = self.n_outputs
+        hdr['NFILTER'] = (self.nfilter, 'same as NINPUTS, kept from version 1')
         hdr['OUTNEW'] = (self.output_uses_new_state, 'output uses the new state x[k+1]')
         hdr['CMDINPUT'] = (self.command_inputs, 'size of the applied-command input block')
         arrays = {}
