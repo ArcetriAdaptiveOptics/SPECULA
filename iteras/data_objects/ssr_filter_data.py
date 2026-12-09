@@ -27,6 +27,10 @@ class PeriodicSparseMatrix:
                              f"got {self.indptr.shape}")
         if self.data.ndim != 2 or self.data.shape[1] != self.indices.size:
             raise ValueError(f"data must have shape (T, {self.indices.size}), got {self.data.shape}")
+        if self.indptr[0] != 0 or self.indptr[-1] != self.indices.size or np.any(np.diff(self.indptr) < 0):
+            raise ValueError("indptr must start at 0, be non-decreasing and end at the number of elements")
+        if self.indices.size and (self.indices.min() < 0 or self.indices.max() >= self.shape[1]):
+            raise ValueError(f"indices must be between 0 and {self.shape[1] - 1}")
 
     @classmethod
     def from_matrices(cls, matrices):
@@ -170,9 +174,17 @@ class SsrFilterData(BaseDataObj):
             raise ValueError(f"A, B, C, D must have 1 or {n_phases} phases, "
                              f"got {[len(item) for item in items]}")
         items = [item * n_phases if len(item) == 1 else item for item in items]
+        return cls._from_periodic(*(PeriodicSparseMatrix.from_matrices(item) for item in items),
+                                  output_uses_new_state, sensor_inputs, command_inputs,
+                                  sensor_schedule, target_device_idx, precision)
+
+    @classmethod
+    def _from_periodic(cls, A, B, C, D, output_uses_new_state, sensor_inputs, command_inputs,
+                       sensor_schedule, target_device_idx, precision):
+        """Build from four PeriodicSparseMatrix and the metadata (from_phases() and restore())."""
         obj = cls.__new__(cls)
         BaseDataObj.__init__(obj, target_device_idx=target_device_idx, precision=precision)
-        obj._set_matrices(*(PeriodicSparseMatrix.from_matrices(item) for item in items))
+        obj._set_matrices(A, B, C, D)
         obj._set_inputs(output_uses_new_state, sensor_inputs, command_inputs, sensor_schedule)
         return obj
 
@@ -466,28 +478,63 @@ class SsrFilterData(BaseDataObj):
         if D_shape != (p, m):
             raise ValueError(f"D shape {D_shape} must be ({p}, {m})")
 
+    # File format version 2: each matrix M in CSR form, with the pattern shared by all
+    # phases: m_indptr (rows + 1,), m_indices (nnz,), m_data (T, nnz) float64
+    VERSION = 2
+
     def save(self, filename):
-        """Save filter data to FITS file."""
+        """
+        Save the system to a file (FITS, npz, npy or HDF5, from the extension).
+
+        Header: VERSION, NPHASES, NSTATES, NINPUTS, NOUTPUTS, OUTNEW (output_uses_new_state),
+        CMDINPUT (command_inputs). Arrays: m_indptr, m_indices, m_data for m = a, b, c, d;
+        sensor_inputs (n_sensors,); sensor_schedule (T, n_sensors), uint8.
+        """
         hdr = fits.Header()
-        hdr['VERSION'] = 1
-        hdr['NFILTER'] = self.nfilter
+        hdr['VERSION'] = self.VERSION
+        hdr['NPHASES'] = self.n_phases
         hdr['NSTATES'] = self.total_states
-        # Block matrices
-        storage.write_object(filename, hdr, {'a': self.A, 'b': self.B, 'c': self.C, 'd': self.D})
+        hdr['NINPUTS'] = self.n_inputs
+        hdr['NOUTPUTS'] = self.n_outputs
+        hdr['OUTNEW'] = (self.output_uses_new_state, 'output uses the new state x[k+1]')
+        hdr['CMDINPUT'] = (self.command_inputs, 'size of the applied-command input block')
+        arrays = {}
+        for name in 'ABCD':
+            M = self._matrices[name]
+            key = name.lower()
+            arrays[key + '_indptr'] = M.indptr
+            arrays[key + '_indices'] = M.indices
+            arrays[key + '_data'] = M.data
+        arrays['sensor_inputs'] = np.asarray(self.sensor_inputs, dtype=np.int64)
+        # uint8: FITS has no boolean images
+        arrays['sensor_schedule'] = self.sensor_schedule.astype(np.uint8)
+        storage.write_object(filename, hdr, arrays)
 
     @staticmethod
     def restore(filename, target_device_idx=None):
-        """Restore filter data from FITS file."""
+        """Restore a system saved by save(); version-1 files (dense block matrices) are also read."""
         with storage.read_object(filename) as f:
-            version = f.header.get('VERSION', 1)
-            if version != 1:
+            hdr = f.header
+            version = hdr.get('VERSION', 1)
+            if version == 1:
+                # Dense block-diagonal matrices of a time-invariant system
+                A, B, C, D = (f.read(name, index) for name, index in zip('abcd', range(1, 5)))
+            elif version == 2:
+                n, m, p = hdr['NSTATES'], hdr['NINPUTS'], hdr['NOUTPUTS']
+                shapes = {'a': (n, n), 'b': (n, m), 'c': (p, n), 'd': (p, m)}
+                matrices = [PeriodicSparseMatrix(shapes[k], f.read(k + '_indptr'), f.read(k + '_indices'),
+                                                 f.read(k + '_data')) for k in 'abcd']
+                sensor_inputs = f.read('sensor_inputs')
+                sensor_schedule = f.read('sensor_schedule').astype(bool)
+            else:
                 raise ValueError(f"Unsupported SSR filter data version: {version}")
-            # Block-diagonal format
-            A = f.read('a', 1)
-            B = f.read('b', 2)
-            C = f.read('c', 3)
-            D = f.read('d', 4)
-        return SsrFilterData(A, B, C, D, target_device_idx=target_device_idx)
+        if version == 1:
+            return SsrFilterData(A, B, C, D, target_device_idx=target_device_idx)
+        obj = SsrFilterData._from_periodic(*matrices, bool(hdr['OUTNEW']), sensor_inputs, hdr['CMDINPUT'],
+                                           sensor_schedule, target_device_idx, None)
+        if obj.n_phases != hdr['NPHASES']:
+            raise ValueError(f"{filename}: NPHASES is {hdr['NPHASES']}, the matrices have {obj.n_phases} phases")
+        return obj
 
     def get_fits_header(self):
         # TODO
