@@ -163,6 +163,7 @@ class _SimTestCase(unittest.TestCase):
             'step': {'class': 'ScheduleGenerator', 'scheduled_values': [[0.0], [1.0]],
                      'scheduled_times': [STEP_TIME], 'modes_per_group': 1},
             'data_store': {'class': 'DataStore', 'store_dir': self.tmp, 'create_tn': False,
+                           'data_format': 'fits',
                            'inputs': {'input_list': ['res-residual.out_value']}},
         }
 

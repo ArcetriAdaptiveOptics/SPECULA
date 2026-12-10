@@ -41,6 +41,13 @@ class _MatVec:
         # Compared in float64, as stored: phases equal there are equal in any dtype
         self.constant = all(np.array_equal(P.data, M.data) for P in phases[1:])
         self._dense = self._columns = self._csr = None
+        # Empty (no states: A, B, C of y = D u) or always zero (D of an integrator):
+        # no product, a fixed zero vector (the GPU kernels do not handle 0 rows or columns)
+        self._zeros = None
+        if rows == 0 or cols == 0 or (self.constant and not M.data.any()):
+            self._zeros = xp.zeros(rows, dtype=obj.dtype)
+            self._phases = None
+            return
         if not self.sparse:
             self._dense = obj.to_xp(M.toarray(), dtype=obj.dtype, force_copy=True)
             self._work = self._dense
@@ -69,6 +76,9 @@ class _MatVec:
             self._work[...] = self._phases[t]
 
     def __call__(self, v):
+        # The callers do not write into the result: the same zero vector can be returned
+        if self._zeros is not None:
+            return self._zeros
         if self._dense is not None:
             return matmul(self._dense, v, self.xp)
         if self._csr is not None:
@@ -108,8 +118,8 @@ class SsrFilter(BaseFilter):
         Default (None): the value stored in ssr_filter_data (True for the filters
         built from lists, gains and integrators). A value given here overrides it.
     simul_params : SimParams, optional
-        Main simulation parameters (loop time step). Needed with ``dt`` or a
-        periodic model.
+        Main simulation parameters (loop time step). Needed with ``dt``, a
+        periodic model, several sensors or command inputs.
     dt : float [s], optional
         Duration of one step of the model (same meaning as the CCD ``dt``): a
         multiple of the loop time step. Model step k ends at the loop step of
@@ -118,7 +128,10 @@ class SsrFilter(BaseFilter):
         model is periodic (T > 1), otherwise not used.
     start_time : float [s], optional
         Start of the first model step (same meaning as the CCD ``start_time``),
-        default 0. The filter does not run before.
+        default 0. The filter does not run before. With several sensors, the
+        sensor_schedule is checked from the first step: if a sensor branch is
+        delayed (":-1" connection, DelayLine), its first frames arrive later,
+        and start_time must be after the first frame of the slowest branch.
     sparse : bool, optional
         Products with the matrices stored sparse (True) or dense (False). Default
         (None): chosen for each matrix, sparse if no row has more than 1/8 of its
@@ -166,7 +179,7 @@ class SsrFilter(BaseFilter):
         if self._timed:
             if simul_params is None:
                 raise ValueError("SsrFilter needs simul_params (loop time step) with dt, "
-                                 "a periodic model or several sensors")
+                                 "a periodic model, several sensors or command inputs")
             self._loop_dt = self.seconds_to_t(simul_params.time_step)
             self._dt = self._loop_dt if dt is None else self.seconds_to_t(dt)
             self._start_time = self.seconds_to_t(start_time)
@@ -282,10 +295,11 @@ class SsrFilter(BaseFilter):
         return True
 
     def prepare_trigger(self, t):
-        # Outside the CUDA graph: the graph reads the working arrays of the matrices
+        # After super(), which selects the target device; outside the CUDA graph,
+        # which reads the working arrays of the matrices
+        super().prepare_trigger(t)
         for matvec in self._matvec.values():
             matvec.set_phase(self._phase)
-        super().prepare_trigger(t)
 
     def _read_inputs(self):
         # A sensor not refreshed has zero columns in B_t and D_t, but its stale value

@@ -490,10 +490,7 @@ class TestLargeSystem(unittest.TestCase):
 
     def test_eigenvalues_1000_filters_of_20_states(self):
         data = SsrFilterData(*chain_filters(1000), target_device_idx=CPU)
-        t0 = time.perf_counter()
         ev = data.get_eigenvalues()
-        elapsed = time.perf_counter() - t0
-        print(f"\nget_eigenvalues, T=1, 20000 states: {elapsed:.3f} s")
         self.assertEqual(ev.dtype, np.complex128)
         self.assertEqual(ev.shape, (20000,))
         np.testing.assert_allclose(ev, 0.1, rtol=1e-12, atol=0)
@@ -513,7 +510,6 @@ class TestLargeSystem(unittest.TestCase):
         t0 = time.perf_counter()
         ev = data.get_eigenvalues()
         elapsed = time.perf_counter() - t0
-        print(f"\nget_eigenvalues, T={len(scales)} ({label}), 20000 states: {elapsed:.3f} s")
         # Each state is its own block: the monodromy of a 1-state block is the product
         # of the diagonal values 0.1 * scale_t over the period
         expected = np.prod(0.1 * np.asarray(scales))
@@ -1566,9 +1562,6 @@ class TestPeriodicSparseMatrixValidation(unittest.TestCase):
         np.testing.assert_array_equal(m.to_dense(1), [[0, 3.0], [4.0, 0]])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 
 # Products of SsrFilter with the model matrices stored sparse (SparseColumns on GPU, scipy on CPU)
 A2 = np.array([[0.9, 0.1], [-0.2, 0.7]])
@@ -1761,6 +1754,21 @@ class TestSparseProducts(unittest.TestCase):
             with self.subTest(sparse=sparse):
                 out, _ = run_filter(data, inputs, CPU, 0, sparse=sparse)
                 np.testing.assert_allclose(out, inputs @ D.T, rtol=1e-12, atol=1e-12)
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_zero_state_system_gpu(self):
+        # A (0, 0), B (0, 2), C (2, 0): no product (the GPU kernels would get 0 rows or columns)
+        D = np.array([[1.0, 2.0], [3.0, 4.0]])
+        data = SsrFilterData.from_phases(np.zeros((0, 0)), np.zeros((0, 2)), np.zeros((2, 0)), D,
+                                         target_device_idx=0, precision=1)
+        inputs = np.random.default_rng(14).standard_normal((4, 2))
+        for sparse in (None, True, False):
+            for accelerate in (False, True):
+                with self.subTest(sparse=sparse, accelerate=accelerate):
+                    out, filt = run_filter(data, inputs, 0, 1, accelerate=accelerate, sparse=sparse)
+                    if accelerate:
+                        self.assertEqual(filt._accel.status, 'accelerated')
+                    np.testing.assert_allclose(out, inputs @ D.T, rtol=1e-6, atol=1e-6)
 
     def test_large_system_is_sparse_and_fast(self):
         from iteras.processing_objects.ssr_filter import SsrFilter
@@ -2119,3 +2127,7 @@ class TestPeriodicCudaGraph(unittest.TestCase):
         scaled.data = 3 * scaled.data
         matvec = _MatVec([a, scaled], obj, sparse=True)
         self.assertFalse(matvec.constant)
+
+
+if __name__ == '__main__':
+    unittest.main()
