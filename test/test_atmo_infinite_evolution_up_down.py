@@ -144,19 +144,21 @@ class TestAtmoInfiniteEvolutionUpDown(unittest.TestCase):
         phase_down_2 = cpuArray(atmo2.layer_list_down[0].phaseInNm.copy())
         phase_up_2 = cpuArray(atmo2.layer_list_up[0].phaseInNm.copy())
 
-        # With infinite screens, the results won't be identical due to different
-        # generation order, but they should both be valid phase screens
-        # Check that all phases have reasonable statistics
+        # Both lists are views of the same screen at their own times: with the same
+        # seed, swapping the two extra_delta_time values swaps the two lists
+        # (down_1 == up_2 and up_1 == down_2). Check the statistics first
         for phase, name in [(phase_down_1, 'down_1'), (phase_up_1, 'up_1'),
                            (phase_down_2, 'down_2'), (phase_up_2, 'up_2')]:
             std = np.std(phase)
             assert std > 0, f"{name}: phase should have non-zero variance"
             assert std < 10000, f"{name}: phase std too large: {std}"
 
-        # The phases should be different between the two configurations
-        # because infinite screens generate lines in different order
+        np.testing.assert_allclose(phase_down_1, phase_up_2, atol=1e-4 * np.std(phase_down_1), rtol=0)
+        np.testing.assert_allclose(phase_up_1, phase_down_2, atol=1e-4 * np.std(phase_down_1), rtol=0)
+
+        # The down lists of the two configurations are 0.1 s apart, so they differ
         assert not np.allclose(phase_down_1, phase_down_2, rtol=0.1), \
-            "Different generation order should produce different phases"
+            "Down lists at different times should differ"
 
     @cpu_and_gpu
     def test_phase_screens_restored_after_trigger(self, target_device_idx, xp):
@@ -508,54 +510,6 @@ class TestAtmoInfiniteEvolutionUpDown(unittest.TestCase):
             f"At least one layer should show decorrelation, got correlations: {correlations}"
 
 
-    @cpu_and_gpu
-    def test_acc_rows_cols_independent(self, target_device_idx, xp):
-        """Test that acc_rows and acc_cols are tracked independently for up and down"""
-        simulParams = SimulParams(pixel_pupil=80, pixel_pitch=0.1, time_step=0.1)
-
-        seeing = WaveGenerator(constant=0.65, target_device_idx=target_device_idx)
-        wind_speed = WaveGenerator(constant=[5.5, 2.3], target_device_idx=target_device_idx)
-        wind_direction = WaveGenerator(constant=[45, 135], target_device_idx=target_device_idx)
-
-        extra_delta_time_down = 0.0
-        extra_delta_time_up = 0.05
-
-        atmo = AtmoInfiniteEvolutionUpDown(
-            simulParams,
-            L0=23,
-            heights=[30.0, 26500.0],
-            Cn2=[0.5, 0.5],
-            fov=120.0,
-            extra_delta_time_down=extra_delta_time_down,
-            extra_delta_time_up=extra_delta_time_up,
-            target_device_idx=target_device_idx
-        )
-
-        atmo.inputs['seeing'].set(seeing.output)
-        atmo.inputs['wind_direction'].set(wind_direction.output)
-        atmo.inputs['wind_speed'].set(wind_speed.output)
-
-        loop = LoopControl()
-        loop.add(seeing, idx=0)
-        loop.add(wind_speed, idx=0)
-        loop.add(wind_direction, idx=0)
-        loop.add(atmo, idx=1)
-        loop.run(run_time=1, dt=1)
-
-        # After first trigger, acc_rows and acc_cols should be different for up and down
-        # (because they have different extra_delta_time)
-        acc_rows_down = atmo.acc_rows.copy()
-        acc_cols_down = atmo.acc_cols.copy()
-        acc_rows_up = atmo.acc_rows_up.copy()
-        acc_cols_up = atmo.acc_cols_up.copy()
-
-        # They should be different (not necessarily always, but likely with wind and offset)
-        # At least verify they exist and are being tracked
-        assert len(acc_rows_down) == 2
-        assert len(acc_cols_down) == 2
-        assert len(acc_rows_up) == 2
-        assert len(acc_cols_up) == 2
-
 
     PITCH, DT, SPEED = 0.02, 0.001, 20.0                    # 1 pixel per step
 
@@ -605,6 +559,7 @@ class TestAtmoInfiniteEvolutionUpDown(unittest.TestCase):
     @cpu_and_gpu
     def test_wind_speed_not_doubled(self, target_device_idx, xp):
         # Both lists move one pixel per step, with the up list later or earlier.
+        # Axis 1 moves with cos(direction), axis 0 with sin(direction)
         shifts = {0: (0, 1), 90: (1, 0), 180: (0, -1), 270: (-1, 0)}
         for direction, (s0, s1) in shifts.items():
             for extra_up in (3 * self.DT, -3 * self.DT):
@@ -655,3 +610,50 @@ class TestAtmoInfiniteEvolutionUpDown(unittest.TestCase):
         for k in range(2, n_steps):
             np.testing.assert_allclose(up[0][k], down[0][k - 2],
                                        atol=1e-4 * np.std(down), rtol=0, err_msg=f'step {k}')
+
+    @cpu_and_gpu
+    def test_changing_wind_direction_raises(self, target_device_idx, xp):
+        atmo = self._atmo(target_device_idx, [0.0], 0.0, -2 * self.DT)
+        for k in range(3):
+            self._step(atmo, k)
+        self.inputs[2].value[:] = 20.0
+        with self.assertRaises(ValueError) as context:
+            self._step(atmo, 3)
+        self.assertIn('wind_direction must be constant', str(context.exception))
+
+    @cpu_and_gpu
+    def test_changing_wind_speed_is_allowed(self, target_device_idx, xp):
+        atmo = self._atmo(target_device_idx, [0.0], 0.0, 2 * self.DT)
+        self._step(atmo, 0)
+        self.inputs[1].value[:] = 2 * self.SPEED
+        for k in range(1, 4):
+            self._step(atmo, k)
+
+    @cpu_and_gpu
+    def test_lists_consistent_when_wind_speed_changes(self, target_device_idx, xp):
+        speeds = [self.SPEED] * 6 + [0.4 * self.SPEED] * 6 + [1.6 * self.SPEED] * 8
+        results = []
+        for extra_down, extra_up in ((0.0, 6 * self.DT), (6 * self.DT, 0.0)):
+            atmo = self._atmo(target_device_idx, [0.0], extra_down, extra_up, seed=7)
+            down, up = [], []
+            for k, speed in enumerate(speeds):
+                self.inputs[1].value[:] = speed
+                self._step(atmo, k)
+                down.append(np.array(cpuArray(atmo.layer_list_down[0].phaseInNm)))
+                up.append(np.array(cpuArray(atmo.layer_list_up[0].phaseInNm)))
+            results.append((np.array(down), np.array(up)))
+        (down_1, up_1), (down_2, up_2) = results
+        np.testing.assert_allclose(up_1, down_2, atol=1e-4 * np.std(down_1), rtol=0)
+        np.testing.assert_allclose(down_1, up_2, atol=1e-4 * np.std(down_1), rtol=0)
+
+    @cpu_and_gpu
+    def test_base_moving_backwards_raises(self, target_device_idx, xp):
+        for extra_down, extra_up, factor in ((2 * self.DT, 4 * self.DT, 0.5),
+                                             (-2 * self.DT, -4 * self.DT, 2.0)):
+            atmo = self._atmo(target_device_idx, [0.0], extra_down, extra_up)
+            for k in range(3):
+                self._step(atmo, k)
+            self.inputs[1].value[:] = factor * self.SPEED
+            with self.assertRaises(ValueError) as context:
+                self._step(atmo, 3)
+            self.assertIn('backwards', str(context.exception))

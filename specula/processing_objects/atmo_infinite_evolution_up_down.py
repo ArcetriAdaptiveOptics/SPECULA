@@ -1,7 +1,6 @@
 from specula import cpuArray, np
 from specula.processing_objects.atmo_infinite_evolution import AtmoInfiniteEvolution
-from specula.base_processing_obj import InputDesc, OutputDesc
-from specula.base_value import BaseValue
+from specula.base_processing_obj import OutputDesc
 from specula.data_objects.layer import Layer
 from specula.data_objects.simul_params import SimulParams
 
@@ -107,11 +106,8 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
         self.outputs['layer_list_down'] = self.layer_list_down
         self.outputs['layer_list_up'] = self.layer_list_up
 
-        # Separate tracking for up, in double precision (see AtmoInfiniteEvolution)
+        # Path travelled by the up list [pixels], for diagnostics (float64 as last_position)
         self.last_position_up = np.zeros(self.n_infinite_phasescreens, dtype=np.float64)
-        self.last_effective_position_up = np.zeros(self.n_infinite_phasescreens, dtype=np.float64)
-        self.acc_rows_up = np.zeros(self.n_infinite_phasescreens)
-        self.acc_cols_up = np.zeros(self.n_infinite_phasescreens)
 
     @classmethod
     def output_names(cls):
@@ -120,10 +116,6 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
                 'layer_list_up': OutputDesc(list, 'List of atmospheric phase screen layers for upward propagation')})
         return result
 
-    # Time-consistent evolution of several views of the same infinite screen:
-    # Every output list L is the same infinite phase screen seen at time t + extra_delta_time_L. All lists share one
-    # persistent "base" state, which is kept at the earliest position along the wind path (minimum extra_delta_time,
-    # per layer). Later views are obtained by generating look-ahead lines on a temporary copy of the screen.
     _AX_EPS = 1e-4
 
     def _init_consistent_state(self, n):
@@ -133,6 +125,10 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
         self._m_base = np.zeros((n, 2), dtype=int)   # lines added by the base per axis
         self._sign = np.zeros((n, 2), dtype=int)     # direction of motion per axis
         self._queues = [[deque(), deque()] for _ in range(n)]
+        self._view_scrn = [[None, None] for _ in range(n)]           # persistent screen per list
+        self._view_m = np.zeros((n, 2, 2), dtype=int)                # its lines per axis
+        self._wind_direction0 = None                 # [deg] fixed at the first trigger
+        self._s_base_prev = None                     # path of the earliest view at the last step
 
     @staticmethod
     def _axis_components(wind_direction_deg):
@@ -151,9 +147,9 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
         js = np.arange(m_from + 1, m_to + 1)
         return (js if positive else js - 1) / c
 
-    def _events(self, ii, comps, a_from_counts, a_to_counts, signs):
+    def _events(self, comps, a_from_counts, a_to_counts, signs):
         ev = []
-        for k in (1, 0):
+        for k in (1, 0):            # axis 1 first on ties, as in the original code
             if abs(comps[k]) < self._AX_EPS:
                 continue
             keys = self._event_keys(comps[k], a_from_counts[k], a_to_counts[k], signs[k] > 0)
@@ -184,6 +180,40 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
         return ((1 - f0) * (1 - f1) * W[0:n, 0:n] + f0 * (1 - f1) * W[1:n + 1, 0:n]
                 + (1 - f0) * f1 * W[0:n, 1:n + 1] + f0 * f1 * W[1:n + 1, 1:n + 1])
 
+    def _check_constant_wind_direction(self, wind_direction):
+        """Store the wind direction at the first trigger; raise if it changes later..
+        """
+        if self._wind_direction0 is None:
+            self._wind_direction0 = wind_direction.copy()
+            return
+        diff = (wind_direction - self._wind_direction0 + 180.0) % 360.0 - 180.0   # 0 == 360
+        changed = np.abs(diff) > 1e-6
+        if np.any(changed):
+            ii = int(np.argmax(changed))
+            raise ValueError(
+                f'{type(self).__name__}: wind_direction must be constant, but layer {ii} '
+                f'changed from {self._wind_direction0[ii]} to {wind_direction[ii]} deg. '
+                'layer_list_down and layer_list_up are views of the same frozen-flow screen '
+                'at different times, which is exact only for a constant direction. '
+                'The wind speed may change (see the class docstring).')
+
+    def _check_base_not_backwards(self, s_base, lists):
+        """Raise if the earliest view moves backwards along the wind path.
+        """
+        if self._s_base_prev is not None:
+            back = s_base < self._s_base_prev - 1e-9
+            if np.any(back):
+                ii = int(np.argmax(back))
+                ext_min = min(float(np.asarray(ext)[ii]) for _, ext in lists)
+                raise ValueError(
+                    f'{type(self).__name__}: the earliest view of layer {ii} would move '
+                    f'backwards along the wind path (from {self._s_base_prev[ii]:.3f} to '
+                    f'{s_base[ii]:.3f} pixels). With min(extra_delta_time_down, '
+                    f'extra_delta_time_up) = {ext_min} s, a change of the wind speed moves it '
+                    'by delta_v * min(extra_delta_time). Use a constant wind speed, or make the '
+                    'smaller extra_delta_time of each layer 0 (subtract it from both).')
+        self._s_base_prev = s_base.copy()
+
     def trigger_code(self):
         """Update all layer lists as time-shifted views of the same screens."""
         wind_speed = cpuArray(self.local_inputs['wind_speed'].value).astype(float)
@@ -191,6 +221,7 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
         n = self.n_infinite_phasescreens
         if not hasattr(self, '_path'):
             self._init_consistent_state(n)
+        self._check_constant_wind_direction(wind_direction)
 
         lists = [(self.layer_list_down, np.asarray(self.extra_delta_time_down, dtype=float)),
                  (self.layer_list_up, np.asarray(self.extra_delta_time_up, dtype=float))]
@@ -202,6 +233,7 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
         self.last_position_up[:] = self.last_position_up + delta_position
         s_lists = np.array([self._path + wind_speed * ext / self.pixel_pitch for _, ext in lists])
         s_base = s_lists.min(axis=0)
+        self._check_base_not_backwards(s_base, lists)
         if self._s0 is None:
             self._s0 = s_base.copy()
 
@@ -209,33 +241,41 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
             comps = self._axis_components(wind_direction[ii])
             signs = [1 if comps[k] >= 0 else -1 for k in (0, 1)]
             for k in (0, 1):
-                if signs[k] != self._sign[ii, k]:
-                    if self._sign[ii, k] != 0 and len(self._queues[ii][k]):
-                        self.logger.warning('wind direction sign change: look-ahead lines discarded')
+                if signs[k] != self._sign[ii, k]:      # first trigger only (direction is constant)
                     self._queues[ii][k].clear()
                     self._sign[ii, k] = signs[k]
 
             def counts_at(s):
-                a = [(s - self._s0[ii]) * comps[k] if abs(comps[k]) >= self._AX_EPS else 0.0 for k in (0, 1)]
+                a = [(s - self._s0[ii]) * comps[k] if abs(comps[k]) >= self._AX_EPS else 0.0
+                     for k in (0, 1)]
                 return [self._counts(a[k]) for k in (0, 1)], a
 
             # 1) advance the persistent base state (earliest view)
             m_new, _ = counts_at(s_base[ii])
             m_old = list(self._m_base[ii])
-            for k, _j in self._events(ii, comps, m_old, [max(m_new[q], m_old[q]) for q in (0, 1)], signs):
+            for k, _j in self._events(comps, m_old, [max(m_new[q], m_old[q]) for q in (0, 1)], signs):
                 self._add(ii, k, self._queues[ii][k].popleft() if self._queues[ii][k]
                           else ps.rng.standard_normal(size=ps.stencil_size), 1 if signs[k] > 0 else 0)
                 self._m_base[ii, k] += 1
 
-            # 2) every list: look ahead from the base on a temporary copy
+            # 2) every list: advance its own screen (lines from the shared queue)
             base_scrn = ps.full_scrn
-            for (layer_list, _), s_l in zip(lists, s_lists[:, ii]):
+            m_base = list(self._m_base[ii])
+            for l, ((layer_list, _), s_l) in enumerate(zip(lists, s_lists[:, ii])):
                 m_l, a = counts_at(s_l)
-                used = [0, 0]
-                for k, _j in self._events(ii, comps, list(self._m_base[ii]),
-                                          [max(m_l[q], self._m_base[ii, q]) for q in (0, 1)], signs):
-                    self._add(ii, k, self._random_vector(ii, k, used[k]), 1 if signs[k] > 0 else 0)
-                    used[k] += 1
+                m_to = [max(m_l[q], m_base[q]) for q in (0, 1)]
+                m_from = list(self._view_m[ii, l])
+                if (self._view_scrn[ii][l] is None
+                        or any(m_from[q] < m_base[q] or m_to[q] < m_from[q] for q in (0, 1))):
+                    self._view_scrn[ii][l] = base_scrn     # re-sync from the base
+                    m_from = m_base
+                ps.full_scrn = self._view_scrn[ii][l]
+                for k, j in self._events(comps, m_from, m_to, signs):
+                    # random vector of line j (1-based) of axis k, base at line m_base[k]
+                    self._add(ii, k, self._random_vector(ii, k, j - 1 - m_base[k]),
+                              1 if signs[k] > 0 else 0)
+                self._view_scrn[ii][l] = ps.full_scrn
+                self._view_m[ii, l] = m_to
                 frac = [a[k] - np.floor(a[k]) for k in (0, 1)]
                 layer_phase = self._view(ps, frac)
                 ps.full_scrn = base_scrn           # restore the base state
@@ -251,21 +291,3 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
         self.outputs['layer_list_down'] = self.layer_list_down
         self.outputs['layer_list_up'] = self.layer_list_up
         self.last_t = self.current_time
-
-    def _save_phase_screen_states(self):
-        """Save current state using references."""
-        saved = []
-        for ps in self.infinite_phasescreens:
-            saved.append({
-                'full_scrn': ps.full_scrn,
-                'random_data_col': ps.random_data_col,
-                'random_data_row': ps.random_data_row
-            })
-        return saved
-
-    def _restore_phase_screen_states(self, saved_states):
-        """Restore phase screens using references."""
-        for i, ps in enumerate(self.infinite_phasescreens):
-            ps.full_scrn = saved_states[i]['full_scrn']
-            ps.random_data_col = saved_states[i]['random_data_col']
-            ps.random_data_row = saved_states[i]['random_data_row']
