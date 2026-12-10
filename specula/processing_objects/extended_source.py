@@ -105,6 +105,7 @@ class ExtendedSource(BaseProcessingObj):
         self.recenter_crop = recenter_crop
         self._crop_shift = (0, 0)           # (y, x) integer pixel shift of the crop window
         self._grid_offset = (0.0, 0.0)      # (y, x) sub-pixel shift of the sampling grid [pixels]
+        self._clip_warned = False           # the crop window reached the array edge (warned once)
 
         # Validate parameters
         self._validate_parameters()
@@ -141,6 +142,9 @@ class ExtendedSource(BaseProcessingObj):
         if self.source_type == 'FROM_PSF':
             if self.pixel_scale_psf is None:
                 raise ValueError("FROM_PSF requires pixel_scale_psf parameter")
+
+        if self.recenter_crop and not (self.source_type == 'FROM_PSF' and self.crop_psf):
+            self.logger.warning("recenter_crop has no effect: it needs source_type 'FROM_PSF' and crop_psf True")
 
     def _is_3d(self) -> bool:
         """Check if this is a 3D extended source"""
@@ -716,6 +720,13 @@ class ExtendedSource(BaseProcessingObj):
                             cy, cx = self._spot_centroid(psf.value)
                             ky = int(np.clip(np.round(cy), -delta, delta))
                             kx = int(np.clip(np.round(cx), -delta, delta))
+                            if not self._clip_warned and (abs(np.round(cy)) > delta or abs(np.round(cx)) > delta):
+                                # the window stops at the array edge: the cut is no longer symmetric
+                                self.logger.warning(
+                                    f'recenter_crop: spot centroid ({cy:.1f}, {cx:.1f}) px is further from the centre '
+                                    f'than the crop window can move ({delta} px): the cut is not symmetric about '
+                                    f'the spot (warned once)')
+                                self._clip_warned = True
                             self._grid_offset = (cy - ky, cx - kx)
                         else:
                             ky, kx = 0, 0
@@ -735,10 +746,10 @@ class ExtendedSource(BaseProcessingObj):
                 self.outputs['coeff'].generation_time = self.current_time
 
     def _spot_centroid(self, psf):
-        """Spot centroid [pixels] relative to the array centre (pixel n/2), in double precision."""
-        p = cpuArray(psf).astype(np.float64)
+        """Spot centroid [pixels] relative to the array centre (pixel n/2)."""
+        p = self.xp.asarray(psf, dtype=self.xp.float64)
         n = p.shape[0]
-        idx = np.arange(n, dtype=np.float64)
+        idx = self.xp.arange(n, dtype=self.xp.float64)
         tot = p.sum()
         return (float(p.sum(axis=1) @ idx / tot) - n / 2,
                 float(p.sum(axis=0) @ idx / tot) - n / 2)
