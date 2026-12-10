@@ -65,6 +65,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### Other
 
+- Documentation: two `SsrFilter` tutorials, basic state-space control (run by the sensor, latency, applied command, several sensors) and periodic / multi-rate models (`dt`, `start_time`, `sensor_schedule`, stability from the monodromy); new page on `IirFilter` and `SsrFilter` as process models (discretization at the time step, generators as inputs, held command in multi-rate loops); step response tutorial: delay and `:-1` counted in time steps, not frames (#PR3)
 - Fixed `output_uses_new_state` of `SsrFilterData` not accepted in YAML files (keyword-only parameters are not seen by `Simul`); `target_device_idx` and `precision` are again the last parameters (#949)
 - Fixed the filters (`BaseFilter`) with a `gain_mod` input that has no value yet, e.g. connected with `:-1` before the first output of its source: the gains were set to NaN, now they stay at 1 (#947)
 - `ExtendedSource`: faster `FROM_PSF` sources ; `trigger()` keeps the initial source when no `psf` input is connected (#948)

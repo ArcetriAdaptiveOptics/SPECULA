@@ -5,7 +5,7 @@ Tutorials
 
 A comprehensive collection of tutorials to help you get started with SPECULA and explore its advanced features. Each tutorial includes practical examples and step-by-step instructions.
 
-The step response and control stability tutorials use only the generic objects of iteras, the simulation
+The step response, control stability and state-space control tutorials use only the generic objects of iteras, the simulation
 framework of SPECULA: they do not need any AO object, and run with the ``iteras`` command too.
 
 .. toctree::
@@ -15,6 +15,9 @@ framework of SPECULA: they do not need any AO object, and run with the ``iteras`
    SCAO simulation tutorial <scao_tutorial>
    Deformable Mirror actuator step response tutorial <step_response_tutorial>
    Control stability and performance analysis tutorial <control_stability_analysis>
+   State-space control with SsrFilter tutorial <ssr_filter_tutorial>
+   Periodic and multi-rate state-space control with SsrFilter tutorial <ssr_filter_periodic_tutorial>
+   Filters as process models (actuator dynamics, coloured disturbances) <filters_as_process_models>
    Field Analyser (deferred computation of PSF, modal analysis and phase cube) tutorial <field_analyser_tutorial>
    EfReplay (exact replay of existing electric field / layer outputs) tutorial <ef_replay_tutorial>
    Pyramid WFS calibration in partial correction regime tutorial <pwfs_calib_pc_tutorial>

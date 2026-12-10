@@ -6,6 +6,8 @@ same for single-rate simulations, where the sensor integration time equals the s
 (``main.time_step``), and for multi-rate simulations, where the sensor integrates over several time steps.
 It assumes a sensor that refreshes its output once per exposure, as the ``CCD`` or ``WindowedIntegration`` with
 ``update_time_on_dt: True``; for sensors that refresh their output at every time step, see the last section.
+The same rule holds for the *delay* of ``SsrFilter``, which must also be the latency assumed in the design of the
+controller (see :doc:`tutorials/ssr_filter_tutorial`).
 
 What the simulation already includes
 ------------------------------------
