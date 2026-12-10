@@ -57,9 +57,11 @@ Entries are short; the PR linked to each one has the details.
 - `ModalAnalysis`: error if the modal mask shape differs from the input field, or if mask pixels fall on zero-amplitude pixels (#925)
 - `AtmoPropagation` with `doFresnel=True`: atmospheric layers act on the whole padded grid, and downwards the field fills the grid (#935)
 - `PowerLoss`: with Fresnel propagation the received power is the intensity in the receiver plane; new `receiver_diameter` (default: point receiver) (#935)
+- `AtmoInfiniteEvolutionUpDown`: `wind_direction` must be constant (a change raises a `ValueError`); the wind speed can vary freely only if the smaller of `extra_delta_time_down`/`extra_delta_time_up` is 0, otherwise a speed change that moves the earliest view backwards raises a `ValueError` (#945)
 
 ### Other
 
+- Fixed `AtmoInfiniteEvolutionUpDown`: the screens moved at twice the wind speed when `extra_delta_time_up` < `extra_delta_time_down`, and the up/down time offset was lost after the first step otherwise. Both lists are now views of the same screen at their own times, with one persistent screen per list (#945)
 - Documentation: installation page review: any conda distribution (Anaconda, Miniconda or Miniforge), pip extras and MPI, pycairo pin of orthogram, no `conda update --all` (#942)
 - Documentation: new page "Loop delay": how to set the delay of a loop, also in multi-rate (delay to add = total delay − sensor integration time); filter `delay` counted in filter triggers, `:-1` one time step; with tests of the delay units and of the stability limits (#930, #938)
 - Fixed `params.yml` saved by `DataStore` with `input_list`, which could not be rerun (#933)
@@ -116,6 +118,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### Upgrade notes
 
+- `AtmoInfiniteEvolutionUpDown` layers change, also with zero `extra_delta_time`: the down list no longer matches `AtmoInfiniteEvolution` with the same seed (different line order and sub-pixel interpolation) (#945)
 - Recalibrate configurations with an SH (interaction matrices, reconstructors, slope nulls): new pixel integration (#839), `Interp2D` grid (#877), LGS kernel sampling (#878)
 - Objects resampling their input with `EFInterpolator` (SH, pyramid) give slopes larger by 1/N and shift their pupils by up to 1 px: check pyramid pupil data and hand-tuned `pup_shifts` (#877)
 - Elongated LGS noise covariances, and the MMSE reconstructors using them, change (#878, #892)
