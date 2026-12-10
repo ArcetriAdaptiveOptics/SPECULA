@@ -9,8 +9,9 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
     """
     Atmospheric infinite phase screens evolution processing object
     with separate layer lists for upward and downward propagation.
-    This class extends AtmoInfiniteEvolution to provide two independent layer
-    lists with different extra_delta_time values.
+    This class extends AtmoInfiniteEvolution to provide two layer lists,
+    time-shifted views of the same screens, with different extra_delta_time
+    values.
 
     Notes
     -----
@@ -23,7 +24,9 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
       two lists are exact time-shifted views of one screen only for a
       constant direction.
     * The wind speed can vary freely only if the smaller ``extra_delta_time``
-      of each layer is 0 (subtract it from both values if needed). Otherwise
+      of each layer is 0 (subtract it from both values if needed: this shifts
+      both lists in time by the same amount, which matters only if their
+      absolute time must match other objects of the simulation). Otherwise
       a speed change of ``delta_v`` moves the earliest view by
       ``delta_v * min(extra_delta_time_down, extra_delta_time_up)``, and a
       change that would move it backwards along the wind path raises a
@@ -236,7 +239,9 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
                     f'{s_base[ii]:.3f} pixels). With min(extra_delta_time_down, '
                     f'extra_delta_time_up) = {ext_min} s, a change of the wind speed moves it '
                     'by delta_v * min(extra_delta_time). Use a constant wind speed, or make the '
-                    'smaller extra_delta_time of each layer 0 (subtract it from both).')
+                    'smaller extra_delta_time of each layer 0 (subtract it from both: this '
+                    'shifts both lists in time by the same amount, which matters only if '
+                    'their absolute time must match other objects of the simulation).')
         self._s_base_prev = s_base.copy()
 
     def trigger_code(self):
