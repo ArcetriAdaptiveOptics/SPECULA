@@ -104,8 +104,11 @@ class BaseFilter(BaseProcessingObj):
         # Process gain_mod input
         if self._gain_mod is None:
             self._gain_mod = self.xp.ones(self._nfilter, dtype=self.dtype)
-        if self.local_inputs['gain_mod'] is not None:
-            gain_mod = self.local_inputs['gain_mod'].value
+        # A gain_mod without a value yet (e.g. connected with ":-1", before the first
+        # output of its source) counts as not connected: asarray(None) would give NaN
+        gain_mod_input = self.local_inputs['gain_mod']
+        if gain_mod_input is not None and gain_mod_input.value is not None:
+            gain_mod = gain_mod_input.value
             gain_mod_array = self.xp.atleast_1d(self.xp.asarray(gain_mod, dtype=self.dtype)).ravel()
 
             # Validate/broadcast gain_mod size
