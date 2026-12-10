@@ -12,6 +12,7 @@ from specula.processing_objects.wave_generator import WaveGenerator
 from specula.processing_objects.atmo_infinite_evolution_up_down import AtmoInfiniteEvolutionUpDown
 from specula.data_objects.layer import Layer
 from specula.data_objects.simul_params import SimulParams
+from specula.base_value import BaseValue
 
 from test.specula_testlib import cpu_and_gpu
 
@@ -554,3 +555,103 @@ class TestAtmoInfiniteEvolutionUpDown(unittest.TestCase):
         assert len(acc_cols_down) == 2
         assert len(acc_rows_up) == 2
         assert len(acc_cols_up) == 2
+
+
+    PITCH, DT, SPEED = 0.02, 0.001, 20.0                    # 1 pixel per step
+
+    def _atmo(self, target_device_idx, directions, extra_delta_time_down, extra_delta_time_up,
+              speeds=None, pixel_pupil=32, seed=1):
+        n_layers = len(directions)
+        if speeds is None:
+            speeds = [self.SPEED] * n_layers
+        params = SimulParams(pixel_pupil=pixel_pupil, pixel_pitch=self.PITCH, time_step=self.DT)
+        atmo = AtmoInfiniteEvolutionUpDown(params, L0=[40.0] * n_layers,
+                                           heights=[10.0 * i for i in range(n_layers)],
+                                           Cn2=[1.0 / n_layers] * n_layers, seed=seed,
+                                           extra_delta_time_down=extra_delta_time_down,
+                                           extra_delta_time_up=extra_delta_time_up,
+                                           target_device_idx=target_device_idx)
+        self.inputs = [BaseValue(value=np.array(v, dtype=float), target_device_idx=target_device_idx)
+                       for v in ([1.0], speeds, directions)]
+        for name, v in zip(('seeing', 'wind_speed', 'wind_direction'), self.inputs):
+            atmo.inputs[name].set(v)
+        atmo.setup()
+        return atmo
+
+    def _step(self, atmo, k):
+        t = atmo.seconds_to_t(k * self.DT)
+        for v in self.inputs:
+            v.generation_time = t
+        atmo.check_ready(t)
+        atmo.trigger()
+        atmo.post_trigger()
+
+    def _run(self, atmo, n_steps):
+        # phase of every layer after every step: arrays (n_layers, n_steps, N, N)
+        down, up = [], []
+        for k in range(n_steps):
+            self._step(atmo, k)
+            down.append([np.array(cpuArray(layer.phaseInNm)) for layer in atmo.layer_list_down])
+            up.append([np.array(cpuArray(layer.phaseInNm)) for layer in atmo.layer_list_up])
+        return np.swapaxes(np.array(down), 0, 1), np.swapaxes(np.array(up), 0, 1)
+
+    def _assert_moved(self, later, earlier, s0, s1, msg=''):
+        # frozen flow: later[i, j] == earlier[i + s0, j + s1] on the overlap
+        n0, n1 = earlier.shape
+        a = earlier[max(s0, 0):n0 + min(s0, 0), max(s1, 0):n1 + min(s1, 0)]
+        b = later[max(-s0, 0):n0 + min(-s0, 0), max(-s1, 0):n1 + min(-s1, 0)]
+        np.testing.assert_allclose(b, a, atol=1e-4 * np.std(earlier), rtol=0, err_msg=msg)
+
+    @cpu_and_gpu
+    def test_wind_speed_not_doubled(self, target_device_idx, xp):
+        # Both lists move one pixel per step, with the up list later or earlier.
+        shifts = {0: (0, 1), 90: (1, 0), 180: (0, -1), 270: (-1, 0)}
+        for direction, (s0, s1) in shifts.items():
+            for extra_up in (3 * self.DT, -3 * self.DT):
+                atmo = self._atmo(target_device_idx, [direction], 0.0, extra_up)
+                down, up = self._run(atmo, 8)
+                for name, frames in (('down', down[0]), ('up', up[0])):
+                    for k in range(1, 7):
+                        self._assert_moved(frames[k + 1], frames[k], s0, s1,
+                                           msg=f'{name}, direction {direction}, '
+                                               f'extra_delta_time_up {extra_up}, step {k}')
+
+    @cpu_and_gpu
+    def test_up_down_offset_kept_every_step(self, target_device_idx, xp):
+        # layer_list_up(t) == layer_list_down(t + extra_delta_time_up - extra_delta_time_down) at every step
+        n_steps = 12
+        for offset in (3, -3, 1, -2):
+            atmo = self._atmo(target_device_idx, [0.0], 0.0, offset * self.DT)
+            down, up = self._run(atmo, n_steps)
+            for k in range(n_steps):
+                if 0 <= k + offset < n_steps:
+                    np.testing.assert_allclose(up[0][k], down[0][k + offset],
+                                               atol=1e-4 * np.std(down), rtol=0,
+                                               err_msg=f'offset {offset} steps, step {k}')
+
+    @cpu_and_gpu
+    def test_fractional_offsets_both_lists(self, target_device_idx, xp):
+        # Sub-pixel extra_delta_time for both lists, 4 steps apart
+        n_steps = 12
+        atmo = self._atmo(target_device_idx, [90.0], -0.25 * self.DT, -4.25 * self.DT)
+        down, up = self._run(atmo, n_steps)
+        for k in range(4, n_steps):
+            np.testing.assert_allclose(up[0][k], down[0][k - 4], atol=1e-4 * np.std(down), rtol=0, err_msg=f'step {k}')
+
+    @cpu_and_gpu
+    def test_equal_offsets_give_identical_lists(self, target_device_idx, xp):
+        atmo = self._atmo(target_device_idx, [30.0], 0.4 * self.DT, 0.4 * self.DT)
+        down, up = self._run(atmo, 8)
+        np.testing.assert_allclose(up, down, atol=1e-4 * np.std(down), rtol=0)
+
+    @cpu_and_gpu
+    def test_diagonal_wind(self, target_device_idx, xp):
+        # Wind at 45 deg, one pixel per axis per step: speed and up/down offset
+        n_steps = 10
+        atmo = self._atmo(target_device_idx, [45.0], 0.0, -2 * self.DT, speeds=[self.SPEED * np.sqrt(2)])
+        down, up = self._run(atmo, n_steps)
+        for k in range(1, n_steps - 1):
+            self._assert_moved(down[0][k + 1], down[0][k], 1, 1, msg=f'step {k}')
+        for k in range(2, n_steps):
+            np.testing.assert_allclose(up[0][k], down[0][k - 2],
+                                       atol=1e-4 * np.std(down), rtol=0, err_msg=f'step {k}')

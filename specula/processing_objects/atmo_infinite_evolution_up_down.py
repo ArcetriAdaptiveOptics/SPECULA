@@ -1,6 +1,7 @@
 from specula import cpuArray, np
 from specula.processing_objects.atmo_infinite_evolution import AtmoInfiniteEvolution
-from specula.base_processing_obj import OutputDesc
+from specula.base_processing_obj import InputDesc, OutputDesc
+from specula.base_value import BaseValue
 from specula.data_objects.layer import Layer
 from specula.data_objects.simul_params import SimulParams
 
@@ -119,67 +120,136 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
                 'layer_list_up': OutputDesc(list, 'List of atmospheric phase screen layers for upward propagation')})
         return result
 
-    def trigger_code(self):
-        """Update both lists by saving/restoring phase screen state."""
+    # Time-consistent evolution of several views of the same infinite screen:
+    # Every output list L is the same infinite phase screen seen at time t + extra_delta_time_L. All lists share one
+    # persistent "base" state, which is kept at the earliest position along the wind path (minimum extra_delta_time,
+    # per layer). Later views are obtained by generating look-ahead lines on a temporary copy of the screen.
+    _AX_EPS = 1e-4
 
-        wind_speed = cpuArray(self.local_inputs['wind_speed'].value)
-        wind_direction = cpuArray(self.local_inputs['wind_direction'].value)
+    def _init_consistent_state(self, n):
+        from collections import deque
+        self._path = np.zeros(n)                     # integrated wind path [pixels]
+        self._s0 = None                              # path offset of the base at t0
+        self._m_base = np.zeros((n, 2), dtype=int)   # lines added by the base per axis
+        self._sign = np.zeros((n, 2), dtype=int)     # direction of motion per axis
+        self._queues = [[deque(), deque()] for _ in range(n)]
 
-        delta_position = wind_speed * self.delta_time / self.pixel_pitch
+    @staticmethod
+    def _axis_components(wind_direction_deg):
+        # same convention as AtmoInfiniteEvolution: array axis 1 moves with cos(dir)
+        # (add_line(1, ...)), array axis 0 with sin(dir) (add_line(0, ...))
+        d = np.radians(wind_direction_deg)
+        return np.sin(d), np.cos(d)
 
-        # Determine which direction to process first based on extra_delta_time
-        # Process the one with smaller extra_delta_time first (earlier in time)
-        down_first = np.all(self.extra_delta_time_down <= self.extra_delta_time_up)
+    def _counts(self, a):
+        """Lines to add (from the t0 window) so that the window starts at floor(a)."""
+        return int(np.floor(a)) if a >= 0 else int(np.ceil(-a))
 
-        if down_first:
-            # Process down first, save state, then process up
-            self._process_propagation_direction(
-                wind_speed, wind_direction, delta_position,
-                self.extra_delta_time_down, self.last_position,
-                self.last_effective_position, self.acc_rows, self.acc_cols,
-                self.layer_list_down
-            )
+    def _event_keys(self, comp, m_from, m_to, positive):
+        # path length s at which the j-th line of this axis is crossed
+        c = abs(comp)
+        js = np.arange(m_from + 1, m_to + 1)
+        return (js if positive else js - 1) / c
 
-            # Save state
-            saved_states = self._save_phase_screen_states()
+    def _events(self, ii, comps, a_from_counts, a_to_counts, signs):
+        ev = []
+        for k in (1, 0):
+            if abs(comps[k]) < self._AX_EPS:
+                continue
+            keys = self._event_keys(comps[k], a_from_counts[k], a_to_counts[k], signs[k] > 0)
+            ev += [(key, 0 if k == 1 else 1, k, j) for key, j in
+                   zip(keys, range(a_from_counts[k] + 1, a_to_counts[k] + 1))]
+        ev.sort()
+        return [(k, j) for _, _, k, j in ev]
 
-            # Process up
-            self._process_propagation_direction(
-                wind_speed, wind_direction, delta_position,
-                self.extra_delta_time_up, self.last_position_up,
-                self.last_effective_position_up, self.acc_rows_up, self.acc_cols_up,
-                self.layer_list_up
-            )
+    def _random_vector(self, ii, k, idx):
+        ps = self.infinite_phasescreens[ii]
+        q = self._queues[ii][k]
+        while len(q) <= idx:
+            q.append(ps.rng.standard_normal(size=ps.stencil_size))
+        return q[idx]
 
-            # Restore down state (keep phase screens at down position)
-            self._restore_phase_screen_states(saved_states)
+    def _add(self, ii, k, vec, after):
+        ps = self.infinite_phasescreens[ii]
+        if k == 1:
+            ps.random_data_row = vec
         else:
-            # Process up first, save state, then process down
-            self._process_propagation_direction(
-                wind_speed, wind_direction, delta_position,
-                self.extra_delta_time_up, self.last_position_up,
-                self.last_effective_position_up, self.acc_rows_up, self.acc_cols_up,
-                self.layer_list_up
-            )
+            ps.random_data_col = vec
+        ps.add_line(k, after)       # flush=True: the vector is consumed
 
-            # Save state
-            saved_states = self._save_phase_screen_states()
+    def _view(self, ps, frac):
+        n = ps.requested_mx_size
+        W = ps.full_scrn
+        f0, f1 = frac
+        return ((1 - f0) * (1 - f1) * W[0:n, 0:n] + f0 * (1 - f1) * W[1:n + 1, 0:n]
+                + (1 - f0) * f1 * W[0:n, 1:n + 1] + f0 * f1 * W[1:n + 1, 1:n + 1])
 
-            # Process down
-            self._process_propagation_direction(
-                wind_speed, wind_direction, delta_position,
-                self.extra_delta_time_down, self.last_position,
-                self.last_effective_position, self.acc_rows, self.acc_cols,
-                self.layer_list_down
-            )
+    def trigger_code(self):
+        """Update all layer lists as time-shifted views of the same screens."""
+        wind_speed = cpuArray(self.local_inputs['wind_speed'].value).astype(float)
+        wind_direction = cpuArray(self.local_inputs['wind_direction'].value).astype(float)
+        n = self.n_infinite_phasescreens
+        if not hasattr(self, '_path'):
+            self._init_consistent_state(n)
 
-            # Restore up state (keep phase screens at up position)
-            # Actually, we want to keep them at down, so restore anyway
-            # No, we should keep the "later" state for next frame
-            # Let's always keep down state
-            if not down_first:
-                pass  # Already at down state
+        lists = [(self.layer_list_down, np.asarray(self.extra_delta_time_down, dtype=float)),
+                 (self.layer_list_up, np.asarray(self.extra_delta_time_up, dtype=float))]
 
+        delta_position = wind_speed * np.asarray(self.delta_time, dtype=float) / self.pixel_pitch
+        self._path += delta_position
+
+        self.last_position[:] = self.last_position + delta_position
+        self.last_position_up[:] = self.last_position_up + delta_position
+        s_lists = np.array([self._path + wind_speed * ext / self.pixel_pitch for _, ext in lists])
+        s_base = s_lists.min(axis=0)
+        if self._s0 is None:
+            self._s0 = s_base.copy()
+
+        for ii, ps in enumerate(self.infinite_phasescreens):
+            comps = self._axis_components(wind_direction[ii])
+            signs = [1 if comps[k] >= 0 else -1 for k in (0, 1)]
+            for k in (0, 1):
+                if signs[k] != self._sign[ii, k]:
+                    if self._sign[ii, k] != 0 and len(self._queues[ii][k]):
+                        self.logger.warning('wind direction sign change: look-ahead lines discarded')
+                    self._queues[ii][k].clear()
+                    self._sign[ii, k] = signs[k]
+
+            def counts_at(s):
+                a = [(s - self._s0[ii]) * comps[k] if abs(comps[k]) >= self._AX_EPS else 0.0 for k in (0, 1)]
+                return [self._counts(a[k]) for k in (0, 1)], a
+
+            # 1) advance the persistent base state (earliest view)
+            m_new, _ = counts_at(s_base[ii])
+            m_old = list(self._m_base[ii])
+            for k, _j in self._events(ii, comps, m_old, [max(m_new[q], m_old[q]) for q in (0, 1)], signs):
+                self._add(ii, k, self._queues[ii][k].popleft() if self._queues[ii][k]
+                          else ps.rng.standard_normal(size=ps.stencil_size), 1 if signs[k] > 0 else 0)
+                self._m_base[ii, k] += 1
+
+            # 2) every list: look ahead from the base on a temporary copy
+            base_scrn = ps.full_scrn
+            for (layer_list, _), s_l in zip(lists, s_lists[:, ii]):
+                m_l, a = counts_at(s_l)
+                used = [0, 0]
+                for k, _j in self._events(ii, comps, list(self._m_base[ii]),
+                                          [max(m_l[q], self._m_base[ii, q]) for q in (0, 1)], signs):
+                    self._add(ii, k, self._random_vector(ii, k, used[k]), 1 if signs[k] > 0 else 0)
+                    used[k] += 1
+                frac = [a[k] - np.floor(a[k]) for k in (0, 1)]
+                layer_phase = self._view(ps, frac)
+                ps.full_scrn = base_scrn           # restore the base state
+                ps.random_data_row = None
+                ps.random_data_col = None
+
+                layer = layer_list[ii]
+                layer.field[:] = self.xp.stack((layer_phase, layer_phase))
+                layer.phaseInNm *= self.scale_coeff * self.xp.sqrt(self.Cn2[ii])
+                layer.A = 1
+                layer.generation_time = self.current_time
+
+        self.outputs['layer_list_down'] = self.layer_list_down
+        self.outputs['layer_list_up'] = self.layer_list_up
         self.last_t = self.current_time
 
     def _save_phase_screen_states(self):
