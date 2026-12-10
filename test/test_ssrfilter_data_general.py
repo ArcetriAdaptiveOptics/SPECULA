@@ -10,6 +10,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 import scipy.linalg
@@ -619,11 +620,13 @@ class TestSsrFilterChecks(unittest.TestCase):
         with_command = SsrFilterData.from_phases(0.5 * I, np.ones((1, 2)), I, np.zeros((1, 2)),
                                                  sensor_inputs=[1], command_inputs=1,
                                                  target_device_idx=CPU)
-        with self.assertRaises(ValueError):
-            self.make(with_command)
-        # Several sensors are supported, but need the loop time step
+        # A command input is supported, but needs the loop time step (timed mode)
         from iteras.data_objects.sim_params import SimParams
         simul_params = SimParams(time_step=0.001, total_time=1.0)
+        with self.assertRaisesRegex(ValueError, 'simul_params'):
+            self.make(with_command)
+        self.make(with_command, simul_params=simul_params)
+        # Several sensors are supported, but need the loop time step
         with self.assertRaisesRegex(ValueError, 'simul_params'):
             self.make(two_sensors)
         self.make(two_sensors, simul_params=simul_params)
@@ -1270,6 +1273,269 @@ class TestMultiSensor(unittest.TestCase):
             out = cpuArray(simul.objs['ssr'].out_comm.value)
         # 5 steps, t = 0..4 ms: x0 += g*2 each step; x1 += g*(1000*t) = g*[0, 1, 2, 3, 4]
         np.testing.assert_allclose(out, [g * 2 * 5, g * (0 + 1 + 2 + 3 + 4)], rtol=1e-12)
+
+
+class TestAppliedCommand(unittest.TestCase):
+    """
+    SsrFilter of a model with command_inputs > 0: u = [sensor * gain_mod, applied command], the applied
+    command read from in_applied_command. The ':-1' connection of a simulation (DM.out_clipped_command
+    read at the next step) is emulated by setting the applied BaseValue to the clipped out_comm after
+    each step. Loop time step 1 ms, single sensor, CPU, double precision.
+    """
+    G = 0.5
+
+    @staticmethod
+    def sim_params():
+        from iteras.data_objects.sim_params import SimParams
+        return SimParams(time_step=0.001, total_time=1.0)
+
+    def make(self, data, **kwargs):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        kwargs.setdefault('simul_params', self.sim_params())
+        return SsrFilter(data, target_device_idx=CPU, precision=0, **kwargs)
+
+    def anti_windup_data(self, gain=None, n_modes=1):
+        """x empty, y[k] = applied[k-1] + gain * s[k] for each mode (D = [diag(gain), I])."""
+        gain = np.full(n_modes, self.G) if gain is None else np.asarray(gain, dtype=float)
+        return SsrFilterData.from_phases(np.zeros((0, 0)), np.zeros((0, 2 * n_modes)),
+                                         np.zeros((n_modes, 0)),
+                                         np.hstack([np.diag(gain), np.eye(n_modes)]),
+                                         sensor_inputs=[n_modes], command_inputs=n_modes,
+                                         target_device_idx=CPU)
+
+    def drive(self, filt, sensor, clip=None, gain_mod=None, applied_start=None, connect_applied=True,
+              log=None):
+        """
+        Run len(sensor) loop steps. The sensor is refreshed at every step. After each step the
+        applied command is set to clip(out_comm) (no clipping if clip is None), to be read at the
+        next step; before the first step it is applied_start (None: no value yet).
+        Returns the out_comm of each step and the applied commands as set after each step.
+        """
+        from iteras.base_value import BaseValue
+        sensor = np.atleast_2d(np.asarray(sensor, dtype=float).T).T      # (n_steps, n_sensor_inputs)
+        s = BaseValue(value=sensor[0].copy(), target_device_idx=CPU)
+        applied = BaseValue(value=applied_start, target_device_idx=CPU)
+        if applied_start is not None:
+            # A command already applied (produced): generation_time >= 0. With -1 (never
+            # produced) SsrFilter would ignore it, as the uninitialised output of an object
+            applied.generation_time = 0
+        filt.inputs['delta_comm'].set(s)
+        if connect_applied:
+            filt.inputs['in_applied_command'].set(applied)
+        if gain_mod is not None:
+            gm = BaseValue(value=np.atleast_1d(np.asarray(gain_mod, dtype=float)), target_device_idx=CPU)
+            filt.inputs['gain_mod'].set(gm)
+        filt.setup()
+        out, sent = [], []
+        for step in range(sensor.shape[0]):
+            t = filt.seconds_to_t(0.001 * step)
+            s.value = sensor[step].copy()
+            s.generation_time = t
+            if gain_mod is not None:
+                gm.generation_time = t
+            ran = filt.check_ready(t)
+            self.assertTrue(ran)
+            filt.trigger()
+            filt.post_trigger()
+            y = np.array(filt.out_comm.value)
+            out.append(y)
+            applied.value = y.copy() if clip is None else clip(y)
+            applied.generation_time = t
+            sent.append(applied.value.copy())
+        return np.array(out), np.array(sent)
+
+    def test_anti_windup_integrator(self):
+        sensor = np.array([1.0] * 6 + [-1.0] * 6)
+        clip = lambda y: np.clip(y, -1.0, 1.0)
+        out, applied = self.drive(self.make(self.anti_windup_data()), sensor, clip=clip)
+        expected = [0.5, 1, 1, 1, 1, 1, 0.5, 0, -0.5, -1, -1, -1]
+        np.testing.assert_allclose(applied[:, 0], expected, rtol=0, atol=1e-14)
+        # Reference: the standard integrator y[k] = y[k-1] + g s[k] with the same clipping winds up
+        y, wound_up, standard = 0.0, [], []
+        for s_k in sensor:
+            y += self.G * s_k
+            wound_up.append(y)
+            standard.append(np.clip(y, -1.0, 1.0))
+        self.assertAlmostEqual(max(wound_up), 3.0, places=12)
+        # At step 6 the anti-windup output leaves saturation, the standard one does not (until step 9)
+        self.assertLess(applied[6, 0], 1.0)
+        self.assertEqual(standard[6], 1.0)
+        self.assertEqual(standard[9], 1.0)
+        self.assertLess(standard[10], 1.0)
+
+    def test_gain_mod_does_not_multiply_the_applied_command(self):
+        sensor = np.array([1.0, 1.0, -1.0, 0.5])
+        # gain_mod 0: the sensor is cut, y = applied of the previous step (hold; applied = y here)
+        out, _ = self.drive(self.make(self.anti_windup_data()), sensor, gain_mod=0.0, applied_start=np.array([0.7]))
+        np.testing.assert_allclose(out[:, 0], 0.7, rtol=0, atol=1e-14)
+        # gain_mod 2: y = applied + 2 g s
+        out, applied = self.drive(self.make(self.anti_windup_data()), sensor, gain_mod=2.0)
+        previous, expected = 0.0, []
+        for s_k in sensor:
+            previous = previous + 2.0 * self.G * s_k
+            expected.append(previous)
+        np.testing.assert_allclose(out[:, 0], expected, rtol=0, atol=1e-14)
+
+    def test_dynamic_model_leaking_towards_the_applied_command(self):
+        g = 0.3
+        data = SsrFilterData.from_phases(np.array([[0.5]]), np.array([[g, 0.5]]), np.eye(1), np.zeros((1, 2)),
+                                         output_uses_new_state=True, sensor_inputs=[1], command_inputs=1,
+                                         target_device_idx=CPU)
+        sensor = np.random.default_rng(3).normal(size=10)
+        clip = lambda y: np.clip(y, -0.4, 0.4)
+        out, applied = self.drive(self.make(data), sensor, clip=clip)
+        x, a, expected_out, expected_applied = 0.0, 0.0, [], []
+        for s_k in sensor:
+            x = 0.5 * x + 0.5 * a + g * s_k
+            a = min(max(x, -0.4), 0.4)
+            expected_out.append(x)
+            expected_applied.append(a)
+        np.testing.assert_allclose(out[:, 0], expected_out, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(applied[:, 0], expected_applied, rtol=0, atol=1e-12)
+        # The test is meaningful only if the clipping acts
+        self.assertTrue(np.any(np.abs(expected_out) > 0.4))
+
+    def test_multi_mode_anti_windup(self):
+        gains = np.array([0.5, 1.0, 0.25])
+        limits = np.array([0.3, 1.0, 2.0])
+        data = self.anti_windup_data(gain=gains, n_modes=3)
+        sensor = np.random.default_rng(5).normal(size=(12, 3)) * 3.0 + 2.0
+        out, applied = self.drive(self.make(data), sensor, clip=lambda y: np.clip(y, -limits, limits))
+        previous, expected_out, expected_applied = np.zeros(3), [], []
+        for s_k in sensor:
+            y = previous + gains * s_k
+            previous = np.clip(y, -limits, limits)
+            expected_out.append(y)
+            expected_applied.append(previous)
+        np.testing.assert_allclose(out, expected_out, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(applied, expected_applied, rtol=0, atol=1e-12)
+        # Each mode is clipped at its own level at least once
+        for m in range(3):
+            self.assertTrue(np.any(np.abs(np.array(expected_out)[:, m]) > limits[m]))
+
+    def test_applied_command_none_is_zero(self):
+        sensor = np.array([2.0, 1.0])
+        filt = self.make(self.anti_windup_data())
+        from iteras.base_value import BaseValue
+        s = BaseValue(value=np.array([2.0]), target_device_idx=CPU)
+        applied = BaseValue(value=None, target_device_idx=CPU)
+        filt.inputs['delta_comm'].set(s)
+        filt.inputs['in_applied_command'].set(applied)
+        filt.setup()
+        s.generation_time = 0
+        self.assertTrue(filt.check_ready(0))
+        filt.trigger()
+        filt.post_trigger()
+        np.testing.assert_allclose(filt.out_comm.value, [self.G * 2.0], atol=1e-14)
+
+    def test_in_applied_command_not_connected(self):
+        from iteras.base_value import BaseValue
+        filt = self.make(self.anti_windup_data())
+        filt.inputs['delta_comm'].set(BaseValue(value=np.array([1.0]), target_device_idx=CPU))
+        with self.assertRaisesRegex(ValueError, 'in_applied_command'):
+            filt.setup()
+
+    def test_in_applied_command_connected_without_command_inputs(self):
+        from iteras.base_value import BaseValue
+        filt = self.make(SsrFilterData.from_integrator([0.5], target_device_idx=CPU))
+        filt.inputs['delta_comm'].set(BaseValue(value=np.array([1.0]), target_device_idx=CPU))
+        filt.inputs['in_applied_command'].set(BaseValue(value=np.array([0.0]), target_device_idx=CPU))
+        with self.assertRaisesRegex(ValueError, 'in_applied_command'):
+            filt.setup()
+
+    def test_wrong_size_raises_at_the_first_trigger(self):
+        filt = self.make(self.anti_windup_data())
+        with self.assertRaisesRegex(ValueError, 'in_applied_command'):
+            self.drive(filt, [1.0, 1.0], applied_start=np.array([0.1, 0.2]))
+
+    def test_needs_simul_params(self):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        with self.assertRaisesRegex(ValueError, 'simul_params'):
+            SsrFilter(self.anti_windup_data(), target_device_idx=CPU, precision=0)
+
+    def test_n_inputs_counts_the_sensor_inputs_only(self):
+        # gain_mod has one element per sensor input: here 2 sensor inputs + 1 command input
+        data = SsrFilterData.from_phases(np.zeros((0, 0)), np.zeros((0, 3)), np.zeros((1, 0)),
+                                         np.array([[1.0, 2.0, 1.0]]), sensor_inputs=[2], command_inputs=1,
+                                         target_device_idx=CPU)
+        filt = self.make(data)
+        self.assertEqual(filt._n_inputs, 2)
+        out, _ = self.drive(filt, [[1.0, 1.0]], gain_mod=[2.0, 3.0], applied_start=np.array([10.0]))
+        np.testing.assert_allclose(out[0], [1.0 * 2.0 + 2.0 * 1.0 * 3.0 + 10.0], atol=1e-14)
+
+    def test_applied_command_does_not_trigger(self):
+        """Sensor at the odd steps with a 2 ms model step; the applied command is refreshed at every step."""
+        from iteras.base_value import BaseValue
+        data = self.anti_windup_data()
+        filt = self.make(data, dt=0.002)
+        s = BaseValue(value=np.array([np.nan]), target_device_idx=CPU)
+        applied = BaseValue(value=None, target_device_idx=CPU)
+        filt.inputs['delta_comm'].set(s)
+        filt.inputs['in_applied_command'].set(applied)
+        filt.setup()
+        ran_steps, out = [], {}
+        for step in range(7):
+            t = filt.seconds_to_t(0.001 * step)
+            if step % 2 == 1:
+                s.value = np.array([1.0])
+                s.generation_time = t
+            applied.value = np.array([0.1 * step])
+            applied.generation_time = t
+            if filt.check_ready(t):
+                filt.trigger()
+                filt.post_trigger()
+                ran_steps.append(step)
+                out[step] = float(filt.out_comm.value[0])
+        self.assertEqual(ran_steps, [1, 3, 5])
+        # y = applied value read at the frame (set at the previous step: 0.1 * (step - 1)... here the same
+        # step, as the value is set before check_ready) + g * s
+        for step in ran_steps:
+            self.assertAlmostEqual(out[step], 0.1 * step + self.G, places=12)
+
+    def test_simulation_with_clipping_loop(self):
+        """Generator -> SsrFilter -> BaseOperation clip -> SsrFilter.in_applied_command (':-1')."""
+        import os
+        import tempfile
+        import yaml
+        from specula.simul import Simul
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, 'filter'))
+            self.anti_windup_data().save(os.path.join(tmp, 'filter', 'aw.fits'))
+            params = {
+                'main': {'class': 'SimulParams', 'root_dir': tmp, 'total_time': 0.012, 'time_step': 0.001},
+                'gen': {'class': 'ScheduleGenerator', 'scheduled_values': [[1.0], [-1.0]],
+                        'scheduled_times': [0.006], 'modes_per_group': 1, 'target_device_idx': -1,
+                        'precision': 0},
+                'filter': {'class': 'SsrFilter', 'ssr_filter_data_object': 'aw', 'simul_params_ref': 'main',
+                           'target_device_idx': -1, 'precision': 0,
+                           'inputs': {'delta_comm': 'gen.output',
+                                      'in_applied_command': 'clip.out_value:-1'}},
+                'store': {'class': 'DataStore', 'store_dir': os.path.join(tmp, 'store'),
+                          'create_tn': False, 'data_format': 'npy', 'target_device_idx': -1,
+                          'inputs': {'input_list': ['applied-clip.out_value']}},
+                'clip': {'class': 'BaseOperation', 'constant_max': -1.0, 'constant_min': 1.0,
+                         'target_device_idx': -1, 'precision': 0,
+                         'inputs': {'in_value1': 'filter.out_comm'}},
+            }
+            path = os.path.join(tmp, 'params.yml')
+            with open(path, 'w') as f:
+                yaml.dump(params, f)
+            # BaseOperation allocates its output with empty_like(): fill it with a large value.
+            # SsrFilter must ignore an applied command never produced (generation_time < 0),
+            # which it reads at step 0 through ':-1'
+            from iteras.processing_objects.base_operation import BaseOperation
+            original_setup = BaseOperation.setup
+
+            def setup_with_garbage_output(operation):
+                original_setup(operation)
+                operation.out_value.value[:] = 1e6
+
+            sim = Simul(path, speed_report=False)
+            with mock.patch.object(BaseOperation, 'setup', setup_with_garbage_output):
+                sim.run()
+            applied = np.load(os.path.join(tmp, 'store', 'applied.npy', 'data.npy'))
+        expected = [0.5, 1, 1, 1, 1, 1, 0.5, 0, -0.5, -1, -1, -1]
+        np.testing.assert_allclose(applied.ravel(), expected, rtol=0, atol=1e-14)
 
 
 class TestPeriodicSparseMatrixValidation(unittest.TestCase):

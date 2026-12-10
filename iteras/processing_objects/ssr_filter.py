@@ -56,8 +56,13 @@ class SsrFilter(BaseFilter):
     where x[k'] is either x[k] or x[k+1] depending on output_uses_new_state parameter.
     
     All filters are handled simultaneously with single matrix operations.
-    u (delta_comm, multiplied by gain_mod) has the n_inputs of the model, y
-    (out_comm) its n_outputs: they differ for a multi-input, multi-output system.
+    u = [sensor inputs * gain_mod, applied command] has the n_inputs of the model,
+    y (out_comm) its n_outputs: they differ for a multi-input, multi-output system.
+    The sensor inputs come from delta_comm (one sensor) or delta_comm_list (one
+    value per sensor); the applied command, for models with command_inputs > 0,
+    from in_applied_command, connected with ":-1" (the command applied at the
+    previous loop step). DM.out_clipped_command is in actuator space when the DM
+    has an m2c matrix: a modal model needs it projected on its modes.
     
     Parameters
     ----------
@@ -102,19 +107,15 @@ class SsrFilter(BaseFilter):
                  target_device_idx=None,
                  precision=None):
 
-        # Systems this object cannot run yet (multi-sensor, or with the applied
-        # command as input)
         d = ssr_filter_data
-        if d.command_inputs != 0:
-            raise ValueError(f"SsrFilter does not support the applied command input yet, "
-                             f"got command_inputs={d.command_inputs}")
 
         self.ssr_filter_data = ssr_filter_data
 
         super().__init__(
             nfilter=ssr_filter_data.n_outputs,
             delay=delay,
-            n_inputs=ssr_filter_data.n_inputs,
+            # delta_comm and gain_mod: the sensor inputs only, not the applied command
+            n_inputs=ssr_filter_data.n_inputs - ssr_filter_data.command_inputs,
             target_device_idx=target_device_idx,
             precision=precision)
 
@@ -129,7 +130,7 @@ class SsrFilter(BaseFilter):
         # Model time step. "Timed" filter: one trigger per model step, at the end of
         # it, with the strict checks of checkInputTimes(). Otherwise (T = 1 without dt)
         # the filter runs when its input is refreshed, as before
-        self._timed = dt is not None or d.n_phases > 1 or d.n_sensors > 1
+        self._timed = dt is not None or d.n_phases > 1 or d.n_sensors > 1 or d.command_inputs > 0
         if self._timed:
             if simul_params is None:
                 raise ValueError("SsrFilter needs simul_params (loop time step) with dt, "
@@ -148,6 +149,12 @@ class SsrFilter(BaseFilter):
         self.inputs['delta_comm'] = InputValue(type=BaseValue, optional=True)
         self.inputs['delta_comm_list'] = InputList(type=BaseValue, optional=True)
         self._use_list = False
+
+        # Applied command (e.g. DM.out_clipped_command connected with ":-1"): the last
+        # block of u, never multiplied by gain_mod and never a trigger source
+        self.inputs['in_applied_command'] = InputValue(type=BaseValue, optional=True)
+        self._command = self.xp.zeros(d.command_inputs, dtype=self.dtype)
+        self._u = self.xp.zeros(d.n_inputs, dtype=self.dtype)
         bounds = np.concatenate(([0], np.cumsum(d.sensor_inputs)))
         self._sensor_slices = [slice(int(a), int(b)) for a, b in zip(bounds[:-1], bounds[1:])]
 
@@ -167,6 +174,8 @@ class SsrFilter(BaseFilter):
         names['delta_comm'] = InputDesc(BaseValue, 'Input of a model with one sensor (or use delta_comm_list)')
         names['delta_comm_list'] = InputDesc(BaseValue, 'Inputs of the sensors, in the order of '
                                                         'sensor_inputs of the model (or use delta_comm)')
+        names['in_applied_command'] = InputDesc(BaseValue, 'Command actually applied, for models with '
+                                                           'command_inputs > 0 (connect with ":-1")')
         return names
 
     def setup(self):
@@ -182,6 +191,10 @@ class SsrFilter(BaseFilter):
             raise ValueError(f'{self.name}: delta_comm_list has {len(values)} input(s), '
                              f'the model has {d.n_sensors} sensors')
         self._use_list = bool(values)
+        has_command = self.local_inputs['in_applied_command'] is not None
+        if has_command != (d.command_inputs > 0):
+            raise ValueError(f'{self.name}: in_applied_command must be connected if and only if the '
+                             f'model has command inputs (command_inputs={d.command_inputs})')
 
     @classmethod
     def output_names(cls):
@@ -260,13 +273,35 @@ class SsrFilter(BaseFilter):
                                      f'sensor_inputs of the model says {block.stop - block.start}')
                 self.delta_comm[block] = array
         self._read_gain_mod()
+        if self.ssr_filter_data.command_inputs > 0:
+            self._read_applied_command()
+
+    def _read_applied_command(self):
+        """Copy the applied command into self._command (zero before its first value)."""
+        applied = self.local_inputs['in_applied_command']
+        # Never produced (generation_time < 0): the output of its object may not be
+        # initialised yet (e.g. BaseOperation allocates it with empty_like)
+        if applied.value is None or applied.generation_time < 0:
+            self._command[:] = 0
+            return
+        array = self.xp.atleast_1d(self.xp.asarray(applied.value, dtype=self.dtype)).ravel()
+        if array.size != self._command.size:
+            raise ValueError(f'{self.name}: in_applied_command has size {array.size}, '
+                             f'command_inputs of the model says {self._command.size}')
+        self._command[:] = array
 
     def trigger_code(self):
         """State-space filter computation."""
         A, B, C, D = (self._matvec[name] for name in 'ABCD')
 
-        # Modulated input
-        u = self.delta_comm * self._gain_mod
+        # Modulated sensor inputs, then the applied command (not modulated)
+        if self._command.size > 0:
+            n_sensor_inputs = self.delta_comm.size
+            self._u[:n_sensor_inputs] = self.delta_comm * self._gain_mod
+            self._u[n_sensor_inputs:] = self._command
+            u = self._u
+        else:
+            u = self.delta_comm * self._gain_mod
 
         # State update
         x_new = A(self._x) + B(u)
