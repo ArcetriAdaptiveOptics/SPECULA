@@ -105,27 +105,35 @@ class SsrFilter(BaseFilter):
     from in_applied_command, connected with ":-1" (the command applied at the
     previous loop step). DM.out_clipped_command is in actuator space when the DM
     has an m2c matrix: a modal model needs it projected on its modes.
+
+    Basic use (T = 1, no ``dt``): the filter runs when its sensor inputs are
+    refreshed, like the other filters; with several sensors, all of them must be
+    refreshed at the same loop step. The applied command and gain_mod are read,
+    but do not trigger the filter. A periodic model (T > 1), or a given ``dt``,
+    runs instead one step per ``dt``, with the sensors checked against the
+    sensor_schedule of the model (see ``dt`` and ``start_time``).
     
     Parameters
     ----------
     ssr_filter_data : SsrFilterData
         State-space model (A, B, C, D)
     delay : float [1], optional
-        Output delay in frames (default: 0)
+        Output delay in frames (default: 0): the latency of the system, the one
+        assumed in the design of the controller (see SsrFilterData, timing contract)
     output_uses_new_state : bool, optional
         If True, output equation uses updated state: y[k] = C*x[k+1] + D*u[k]
         If False, output equation uses current state: y[k] = C*x[k] + D*u[k]
         Default (None): the value stored in ssr_filter_data (True for the filters
         built from lists, gains and integrators). A value given here overrides it.
     simul_params : SimParams, optional
-        Main simulation parameters (loop time step). Needed with ``dt``, a
-        periodic model, several sensors or command inputs.
+        Main simulation parameters (loop time step). Needed with ``dt`` or a
+        periodic model.
     dt : float [s], optional
         Duration of one step of the model (same meaning as the CCD ``dt``): a
         multiple of the loop time step. Model step k ends at the loop step of
         time t such that ``(t + time_step - start_time) % dt == 0``, like a CCD
         frame, and its phase is k mod T. Default: the loop time step if the
-        model is periodic (T > 1), otherwise not used.
+        model is periodic (T > 1), otherwise not used (basic use).
     start_time : float [s], optional
         Start of the first model step (same meaning as the CCD ``start_time``),
         default 0. The filter does not run before. With several sensors, the
@@ -174,12 +182,12 @@ class SsrFilter(BaseFilter):
 
         # Model time step. "Timed" filter: one trigger per model step, at the end of
         # it, with the strict checks of checkInputTimes(). Otherwise (T = 1 without dt)
-        # the filter runs when its input is refreshed, as before
-        self._timed = dt is not None or d.n_phases > 1 or d.n_sensors > 1 or d.command_inputs > 0
+        # the filter runs when its sensor inputs are refreshed
+        self._timed = dt is not None or d.n_phases > 1
         if self._timed:
             if simul_params is None:
-                raise ValueError("SsrFilter needs simul_params (loop time step) with dt, "
-                                 "a periodic model, several sensors or command inputs")
+                raise ValueError("SsrFilter needs simul_params (loop time step) with dt "
+                                 "or a periodic model")
             self._loop_dt = self.seconds_to_t(simul_params.time_step)
             self._dt = self._loop_dt if dt is None else self.seconds_to_t(dt)
             self._start_time = self.seconds_to_t(start_time)
@@ -264,7 +272,7 @@ class SsrFilter(BaseFilter):
 
     def checkInputTimes(self):
         if not self._timed:
-            return super().checkInputTimes()
+            return self._check_sensors_refreshed()
         # Called at every loop step: one trigger at the end of each model step,
         # by a refreshed sensor or, for a phase without sensors, by the clock
         self.get_all_inputs()
@@ -291,6 +299,23 @@ class SsrFilter(BaseFilter):
                 f'model expects {expected.tolist()}. Check the sensor rates and start times '
                 f'against the model, dt and start_time.')
         self._phase = phase
+        self._refreshed = refreshed
+        return True
+
+    def _check_sensors_refreshed(self):
+        # Basic use: triggered by the sensors only. The applied command (":-1") and
+        # gain_mod may be refreshed at every loop step, between two sensor frames:
+        # a trigger then would integrate the same sensor value again
+        self.get_all_inputs()
+        refreshed = self._sensor_refreshed()
+        if not refreshed.any():
+            return False
+        if not refreshed.all():
+            raise ValueError(
+                f'{self.name}: at t={self.t_to_seconds(self.current_time)} s only the sensors '
+                f'{np.flatnonzero(refreshed).tolist()} were refreshed: without dt, the model '
+                f'(T = 1) uses all of them at each step. For sensors at different rates, use a '
+                f'periodic model with a sensor_schedule and dt.')
         self._refreshed = refreshed
         return True
 

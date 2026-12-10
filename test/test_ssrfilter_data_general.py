@@ -616,16 +616,15 @@ class TestSsrFilterChecks(unittest.TestCase):
         with_command = SsrFilterData.from_phases(0.5 * I, np.ones((1, 2)), I, np.zeros((1, 2)),
                                                  sensor_inputs=[1], command_inputs=1,
                                                  target_device_idx=CPU)
-        # A command input is supported, but needs the loop time step (timed mode)
+        # A command input and several sensors (T = 1): basic use, run by the sensors,
+        # without simul_params; with dt they need the loop time step
         from iteras.data_objects.sim_params import SimParams
         simul_params = SimParams(time_step=0.001, total_time=1.0)
-        with self.assertRaisesRegex(ValueError, 'simul_params'):
-            self.make(with_command)
-        self.make(with_command, simul_params=simul_params)
-        # Several sensors are supported, but need the loop time step
-        with self.assertRaisesRegex(ValueError, 'simul_params'):
-            self.make(two_sensors)
-        self.make(two_sensors, simul_params=simul_params)
+        for data in (with_command, two_sensors):
+            self.assertFalse(self.make(data)._timed)
+            with self.assertRaisesRegex(ValueError, 'simul_params'):
+                self.make(data, dt=0.001)
+            self.assertTrue(self.make(data, simul_params=simul_params, dt=0.001)._timed)
         # A periodic model is supported, but needs the loop time step
         with self.assertRaisesRegex(ValueError, 'simul_params'):
             self.make(periodic)
@@ -1442,10 +1441,12 @@ class TestAppliedCommand(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'in_applied_command'):
             self.drive(filt, [1.0, 1.0], applied_start=np.array([0.1, 0.2]))
 
-    def test_needs_simul_params(self):
+    def test_basic_use_without_simul_params(self):
         from iteras.processing_objects.ssr_filter import SsrFilter
+        filt = SsrFilter(self.anti_windup_data(), target_device_idx=CPU, precision=0)
+        self.assertFalse(filt._timed)
         with self.assertRaisesRegex(ValueError, 'simul_params'):
-            SsrFilter(self.anti_windup_data(), target_device_idx=CPU, precision=0)
+            SsrFilter(self.anti_windup_data(), dt=0.001, target_device_idx=CPU, precision=0)
 
     def test_n_inputs_counts_the_sensor_inputs_only(self):
         # gain_mod has one element per sensor input: here 2 sensor inputs + 1 command input
@@ -1530,6 +1531,157 @@ class TestAppliedCommand(unittest.TestCase):
             applied = np.load(os.path.join(tmp, 'store', 'applied.npy', 'data.npy'))
         expected = [0.5, 1, 1, 1, 1, 1, 0.5, 0, -0.5, -1, -1, -1]
         np.testing.assert_allclose(applied.ravel(), expected, rtol=0, atol=1e-14)
+
+
+class TestBasicUseTriggering(unittest.TestCase):
+    """
+    Basic use (T = 1, no dt): SsrFilter runs only when its sensor inputs are refreshed. The applied
+    command (":-1") and gain_mod, refreshed at every loop step, do not trigger it. Loop step 1 ms,
+    sensors refreshed at the odd steps (frame of 2 ms). Before this change a model with command
+    inputs or several sensors was forced into timed mode (dt = loop time step, simul_params needed),
+    and the stricter checks or the extra triggers below did not apply.
+    """
+    G = 0.5
+    N_STEPS = 9
+    FRAMES = [1, 3, 5, 7]
+
+    @staticmethod
+    def sim_params():
+        from iteras.data_objects.sim_params import SimParams
+        return SimParams(time_step=0.001, total_time=1.0)
+
+    def make(self, data, timed=False, **kwargs):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        if timed:
+            kwargs.setdefault('simul_params', self.sim_params())
+            kwargs.setdefault('dt', 0.002)
+        return SsrFilter(data, target_device_idx=CPU, precision=0, **kwargs)
+
+    @staticmethod
+    def sensor_value(step, k=0):
+        return (step + 1.0) * (1.0 + k)
+
+    @staticmethod
+    def applied_value(step):
+        return 0.1 * step + 0.03 * (step % 3)
+
+    def drive(self, filt, n_sensors=1, frames=None, applied=False, gain_mod=None, refreshed_at=None):
+        """
+        Loop steps 0..N_STEPS-1. Sensor k is refreshed at the steps of refreshed_at[k] (default:
+        frames for all), with value sensor_value(step, k); NaN before its first frame. The applied
+        command (if any) and gain_mod (if any) are refreshed at every step. Returns the steps at
+        which the filter ran and the out_comm values at those steps.
+        """
+        from iteras.base_value import BaseValue
+        frames = self.FRAMES if frames is None else frames
+        refreshed_at = [frames] * n_sensors if refreshed_at is None else refreshed_at
+        sensors = [BaseValue(value=np.array([np.nan]), target_device_idx=CPU) for _ in range(n_sensors)]
+        if n_sensors == 1:
+            filt.inputs['delta_comm'].set(sensors[0])
+        else:
+            filt.inputs['delta_comm_list'].set(sensors)
+        if applied:
+            ap = BaseValue(value=np.array([0.0]), target_device_idx=CPU)
+            filt.inputs['in_applied_command'].set(ap)
+        if gain_mod is not None:
+            gm = BaseValue(value=np.array([gain_mod]), target_device_idx=CPU)
+            filt.inputs['gain_mod'].set(gm)
+        filt.setup()
+        ran_steps, out = [], []
+        for step in range(self.N_STEPS):
+            t = filt.seconds_to_t(0.001 * step)
+            for k, sensor in enumerate(sensors):
+                if step in refreshed_at[k]:
+                    sensor.value = np.array([self.sensor_value(step, k)])
+                    sensor.generation_time = t
+            if applied:
+                ap.value = np.array([self.applied_value(step)])
+                ap.generation_time = t
+            if gain_mod is not None:
+                gm.generation_time = t
+            if filt.check_ready(t):
+                filt.trigger()
+                filt.post_trigger()
+                # Runs counted by the output time: it changes only when trigger_code() was executed
+                self.assertEqual(filt.out_comm.generation_time, t)
+                ran_steps.append(step)
+                out.append(np.array(filt.out_comm.value))
+        return ran_steps, np.array(out)
+
+    def anti_windup_data(self):
+        return TestAppliedCommand().anti_windup_data(gain=[self.G])
+
+    def two_sensor_data(self, g1=0.5, g2=0.25):
+        """x += g1 s1 + g2 s2, y = x (updated state): the output is the running sum."""
+        return SsrFilterData.from_phases(np.eye(1), np.array([[g1, g2]]), np.eye(1), np.zeros((1, 2)),
+                                         output_uses_new_state=True, sensor_inputs=[1, 1],
+                                         target_device_idx=CPU)
+
+    def test_applied_command_with_slow_sensor_runs_at_sensor_steps(self):
+        ran, out = self.drive(self.make(self.anti_windup_data()), applied=True)
+        # Before the change: forced into timed mode, error without simul_params
+        self.assertEqual(ran, self.FRAMES)
+        expected = [self.applied_value(k) + self.G * self.sensor_value(k) for k in self.FRAMES]
+        np.testing.assert_allclose(out[:, 0], expected, rtol=0, atol=1e-14)
+
+    def test_applied_command_same_as_timed_with_dt(self):
+        ran, out = self.drive(self.make(self.anti_windup_data()), applied=True)
+        ran_t, out_t = self.drive(self.make(self.anti_windup_data(), timed=True), applied=True)
+        self.assertEqual(ran, ran_t)
+        np.testing.assert_allclose(out, out_t, rtol=0, atol=1e-14)
+
+    def test_two_sensors_same_rate_run_at_sensor_steps(self):
+        ran, out = self.drive(self.make(self.two_sensor_data()), n_sensors=2)
+        # Fails before the change: several sensors forced timed mode (needs simul_params)
+        self.assertEqual(ran, self.FRAMES)
+        steps = np.array(self.FRAMES)
+        increments = 0.5 * self.sensor_value(steps, 0) + 0.25 * self.sensor_value(steps, 1)
+        np.testing.assert_allclose(out[:, 0], np.cumsum(increments), rtol=0, atol=1e-14)
+
+    def test_two_sensors_same_as_timed_with_dt(self):
+        ran, out = self.drive(self.make(self.two_sensor_data()), n_sensors=2)
+        ran_t, out_t = self.drive(self.make(self.two_sensor_data(), timed=True), n_sensors=2)
+        self.assertEqual(ran, ran_t)
+        np.testing.assert_allclose(out, out_t, rtol=0, atol=1e-14)
+
+    def test_two_sensors_partial_refresh_rejected(self):
+        # Sensor 0 at the frames, sensor 1 at other steps: error at the first frame, step 1
+        with self.assertRaisesRegex(ValueError, 'only the sensors'):
+            self.drive(self.make(self.two_sensor_data()), n_sensors=2,
+                       refreshed_at=[self.FRAMES, [2, 4]])
+
+    def test_gain_mod_every_step_does_not_trigger(self):
+        g, gm = 0.5, 2.0
+        data = SsrFilterData.from_integrator([g], target_device_idx=CPU)
+        ran, out = self.drive(self.make(data), gain_mod=gm)
+        self.assertEqual(ran, self.FRAMES)
+        # Each sensor value integrated once: n * g * s * gain_mod with the sensor values of the frames
+        # (before the change gain_mod triggered at every step and the value would be integrated twice)
+        expected = np.cumsum([g * gm * self.sensor_value(k) for k in self.FRAMES])
+        np.testing.assert_allclose(out[:, 0], expected, rtol=0, atol=1e-14)
+
+    def test_gain_mod_constant_sensor_integrates_n_times(self):
+        from iteras.base_value import BaseValue
+        g, gm, s_value = 0.5, 2.0, 3.0
+        filt = self.make(SsrFilterData.from_integrator([g], target_device_idx=CPU))
+        s = BaseValue(value=np.array([s_value]), target_device_idx=CPU)
+        mod = BaseValue(value=np.array([gm]), target_device_idx=CPU)
+        filt.inputs['delta_comm'].set(s)
+        filt.inputs['gain_mod'].set(mod)
+        filt.setup()
+        n_frames = 0
+        for step in range(8):
+            t = filt.seconds_to_t(0.001 * step)
+            mod.generation_time = t
+            if step % 2 == 1:
+                s.generation_time = t
+            if filt.check_ready(t):
+                filt.trigger()
+                filt.post_trigger()
+                n_frames += 1
+        self.assertEqual(n_frames, 4)
+        # n g s gain_mod, not 2 n (the old behaviour integrated at every gain_mod refresh)
+        self.assertAlmostEqual(float(filt.out_comm.value[0]), n_frames * g * s_value * gm, places=12)
 
 
 class TestPeriodicSparseMatrixValidation(unittest.TestCase):

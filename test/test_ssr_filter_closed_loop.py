@@ -6,8 +6,11 @@ Common setup: loop time step 1 ms, scalar mode, unit plant response. The residua
 r[t] = d[t] - c[t-1] (BaseOperation, ':-1' feedback), d a unit step starting at 8 ms.
 The model is saved to a file and read by SsrFilter through ``ssr_filter_data_object``.
 
-Class 1: integrator with the delay inside the model (single sensor)
--------------------------------------------------------------------
+Class 1: delay units, with a delay state in the model (single sensor)
+---------------------------------------------------------------------
+A check of the time units, not a recommended use: a delay state of the model is one model
+step, i.e. one sensor frame, and it adds up with the SsrFilter ``delay``. (In practice the
+latency goes in ``delay``; the past-command states of e.g. an LQG model do not delay the output.)
 Model (T = 1, output_uses_new_state=True), state [x_int, x_d]:
     x_int[k+1] = x_int[k] + g u[k],  x_d[k+1] = x_int[k],  y[k] = x_d[k+1] = x_int[k]
     A = [[1, 0], [1, 0]], B = [[g], [0]], C = [[0, 1]], D = [[0]]
@@ -17,7 +20,7 @@ Closed-loop state [x_int, x_d], r[k] = -y[k-1] = -x_d[k]:
     x_int[k+1] = x_int[k] - g x_d[k],  x_d[k+1] = x_int[k]
     A_cl = [[1, -g], [1, 0]],  char. polynomial z^2 - z + g
 complex roots of modulus sqrt(g): stable for g < 1 exactly. With an extra ``delay: 1`` of the
-SsrFilter the delay is counted twice (z^-3): limit g = 0.618 (``Integrator`` delay 2).
+SsrFilter the two delays add up (z^-3): limit g = 0.618 (``Integrator`` delay 2).
 
 Class 2: multi-rate periodic loop (two sensors, T = 2)
 ------------------------------------------------------
@@ -168,8 +171,8 @@ class _SimTestCase(unittest.TestCase):
         }
 
 
-class TestDelayInsideModel(_SimTestCase):
-    """Class 1: single sensor, C(z) = g/(z-1) with the delay as a state of the model."""
+class TestDelayUnits(_SimTestCase):
+    """Class 1: single sensor, C(z) = g/(z-1) with a delay state in the model (time units)."""
 
     def _run(self, n_frame, g, kind, delay=0, int_delay=1, dt_model=None):
         """kind 'ssr' (SsrFilter of the delay-integrator model) or 'int' (Integrator)."""
@@ -199,8 +202,8 @@ class TestDelayInsideModel(_SimTestCase):
         res = self._run(n_frame, g, 'ssr', **kw)
         return _ratio_of(res, int(round(STEP_TIME / TIME_STEP)), N_WINDOW * n_frame)
 
-    def test_a_legacy_mode_equals_integrator_delay_1(self):
-        """N=1, SsrFilter without dt (not timed) == Integrator delay 1."""
+    def test_a_basic_mode_equals_integrator_delay_1(self):
+        """N=1, SsrFilter without dt (basic use, run by the sensor) == Integrator delay 1."""
         res_ssr = self._run(1, 0.5, 'ssr')
         res_int = self._run(1, 0.5, 'int', int_delay=1)
         self.assertGreater(np.max(np.abs(res_int - 1.0)), 0.1)  # the loop acts
@@ -227,8 +230,8 @@ class TestDelayInsideModel(_SimTestCase):
             rho = np.max(np.abs(_delay_integrator_closed_loop(g).get_eigenvalues()))
             self.assertAlmostEqual(rho, np.sqrt(g), places=12)
 
-    def test_d_delay_counted_twice(self):
-        """SsrFilter delay=1 on top of the delay in the model: z^-3, limit 0.618."""
+    def test_d_delay_state_and_filter_delay_add_up(self):
+        """SsrFilter delay=1 on top of the delay state of the model: z^-3, limit 0.618."""
         dt = 4 * TIME_STEP
         res_ssr = self._run(4, 0.5, 'ssr', delay=1, dt_model=dt)
         res_int = self._run(4, 0.5, 'int', int_delay=2)

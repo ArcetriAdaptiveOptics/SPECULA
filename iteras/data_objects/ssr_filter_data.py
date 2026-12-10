@@ -59,13 +59,16 @@ class SsrFilterData(BaseDataObj):
       same ``dt`` and ``start_time`` (as the CCD); its phase is k mod T, so
       phase 0 is the first step after ``start_time``. The sensors refreshed at
       that step must be exactly the True entries of ``sensor_schedule[t]``,
-      otherwise ``SsrFilter`` raises an error.
+      otherwise ``SsrFilter`` raises an error. Basic use (T = 1, no ``dt``):
+      the model step is the sensor frame, ``SsrFilter`` runs when all its
+      sensors are refreshed.
     - Delays. With an integrating WFS and an integer ``SsrFilter`` delay d
       (counted in model steps, i.e. sensor frames), the command-to-measurement
       model of the loop is z^-(d+1) steps: one step of WFS integration, the
-      DM updated at the start of an exposure. A model that already contains
-      delay states in A must be run with d = 0, otherwise the delay is counted
-      twice. A fractional d interpolates two consecutive commands, as the mean
+      DM updated at the start of an exposure. d is the latency of the system:
+      it must be the one assumed in the design of the controller. States of
+      past commands in the model (e.g. in an LQG controller) model the plant
+      and do not delay the output: they do not replace d. A fractional d interpolates two consecutive commands, as the mean
       seen by the WFS; the science path also sees the difference between them
       (intra-frame ripple), which this model does not include.
     - Applied command. Connected with ``:-1``, it is at step k the command
