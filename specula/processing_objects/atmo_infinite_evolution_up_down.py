@@ -11,6 +11,31 @@ class AtmoInfiniteEvolutionUpDown(AtmoInfiniteEvolution):
     with separate layer lists for upward and downward propagation.
     This class extends AtmoInfiniteEvolution to provide two independent layer
     lists with different extra_delta_time values.
+
+    Notes
+    -----
+    * ``layer_list_down`` and ``layer_list_up`` are views of the same
+      frozen-flow screen at times ``t + extra_delta_time_down`` and
+      ``t + extra_delta_time_up``. With the same seed, swapping the two
+      values swaps the two lists.
+    * ``wind_direction`` must be constant. The direction is stored at the
+      first trigger, and a later change raises a ``ValueError``, because the
+      two lists are exact time-shifted views of one screen only for a
+      constant direction.
+    * The wind speed can vary freely only if the smaller ``extra_delta_time``
+      of each layer is 0 (subtract it from both values if needed). Otherwise
+      a speed change of ``delta_v`` moves the earliest view by
+      ``delta_v * min(extra_delta_time_down, extra_delta_time_up)``, and a
+      change that would move it backwards along the wind path raises a
+      ``ValueError``.
+
+    Scheme: each list keeps its own persistent screen, which is advanced line
+    by line along the wind path. The random vectors for new lines come from a
+    shared queue per layer and axis, indexed by line number, so both lists
+    receive the same vector for the same line, whatever order they reach it
+    in. A persistent base state follows the earliest view; if a list's view
+    would move backwards (behind its own screen or behind the base), that
+    list's screen is re-synced from the base and advanced again from there.
     """
     def __init__(self,
                  simul_params: SimulParams,
