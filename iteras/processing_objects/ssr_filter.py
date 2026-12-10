@@ -11,30 +11,62 @@ from iteras.lib.graph_matmul import matmul, SparseColumns
 
 class _MatVec:
     """
-    y = M v for one matrix of the model, in the dtype of the filter:
+    y = M_t v for one matrix of the model at the current phase t, in the dtype of
+    the filter:
 
     - dense: graph_matmul.matmul(), as before (small or dense matrices);
     - sparse on GPU: SparseColumns of M.T (one thread per row of M, only the stored
       elements are read, can be captured in a CUDA graph);
     - sparse on CPU: scipy.sparse CSR.
+
+    The product always reads the same working array (dense matrix, SparseColumns
+    weights or CSR data), so that a CUDA graph captured at one phase stays valid:
+    set_phase() copies the values of phase t into it, in place, before the step.
+    The phases share the sparsity pattern (SsrFilterData), so only the values are
+    copied, and only for a matrix that differs between phases (e.g. B and D of a
+    multi-rate model, with zero columns of a slow sensor at some phases).
     """
     # Same threshold as SparseColumns.from_dense(): above it the dense product is faster
     MAX_FRACTION = 0.125
 
-    def __init__(self, M, obj, sparse=None):
-        self.xp = obj.xp
+    def __init__(self, phases, obj, sparse=None):
+        """phases: list of the scipy CSR matrices of the phases (float64, same pattern)."""
+        xp = self.xp = obj.xp
+        M = phases[0]
         rows, cols = M.shape
         if sparse is None:
             per_row = np.diff(M.indptr).max() if rows > 0 else 0
             sparse = per_row <= self.MAX_FRACTION * cols
         self.sparse = bool(sparse)
+        # Compared in float64, as stored: phases equal there are equal in any dtype
+        self.constant = all(np.array_equal(P.data, M.data) for P in phases[1:])
         self._dense = self._columns = self._csr = None
         if not self.sparse:
             self._dense = obj.to_xp(M.toarray(), dtype=obj.dtype, force_copy=True)
-        elif self.xp is np:
-            self._csr = M.astype(obj.dtype)
+            self._work = self._dense
+            values = [P.toarray() for P in phases]
+        elif xp is np:
+            self._csr = M.astype(obj.dtype, copy=True)  # written by set_phase(): not a view of the model
+            self._work = self._csr.data
+            values = [P.data for P in phases]
         else:
-            self._columns = SparseColumns.from_scipy(M.T, self.xp, dtype=obj.dtype)
+            self._columns = SparseColumns.from_scipy(M.T, xp, dtype=obj.dtype)
+            self._work = self._columns.w
+            values = [self._columns.w]
+            for P in phases[1:]:
+                c = SparseColumns.from_scipy(P.T, xp, dtype=obj.dtype)
+                if not bool(xp.array_equal(c.idx, self._columns.idx)):
+                    raise ValueError('the phases of a matrix must have the same sparsity pattern')
+                values.append(c.w)
+        # Values of each phase, (T, *shape of the working array), kept only if they change
+        self._phases = None
+        if not self.constant:
+            self._phases = xp.stack([xp.asarray(v, dtype=obj.dtype) for v in values])
+
+    def set_phase(self, t):
+        """Copy the values of phase t into the working array (nothing for a constant matrix)."""
+        if self._phases is not None:
+            self._work[...] = self._phases[t]
 
     def __call__(self, v):
         if self._dense is not None:
@@ -163,10 +195,10 @@ class SsrFilter(BaseFilter):
         # Products with each matrix, in the dtype of this object like the state and the
         # input: the products are then the same with and without a CUDA graph.
         # Built from the sparse model, without a dense copy of large matrices.
-        # One set per phase; self._matvec is the one of the current phase
-        self._matvec_phases = [{name: _MatVec(ssr_filter_data.to_sparse(name, t), self, sparse)
-                                for name in 'ABCD'} for t in range(d.n_phases)]
-        self._matvec = self._matvec_phases[0]
+        # The values of the current phase are copied in place by prepare_trigger()
+        self._matvec = {name: _MatVec([ssr_filter_data.to_sparse(name, t) for t in range(d.n_phases)],
+                                      self, sparse)
+                        for name in 'ABCD'}
 
     @classmethod
     def input_names(cls):
@@ -202,10 +234,8 @@ class SsrFilter(BaseFilter):
 
     def can_accelerate(self):
         # The products use graph_matmul.matmul() or SparseColumns, which can be
-        # captured, and the state is updated in place. A periodic model changes
-        # matrices at each step: not captured yet
-        if self.ssr_filter_data.n_phases > 1:
-            return 'periodic model (T > 1): not captured in a CUDA graph yet'
+        # captured; the state, the inputs and the matrices of the current phase
+        # (set_phase() in prepare_trigger()) are updated in place
         return True
 
     def _sensor_values(self):
@@ -252,7 +282,9 @@ class SsrFilter(BaseFilter):
         return True
 
     def prepare_trigger(self, t):
-        self._matvec = self._matvec_phases[self._phase]
+        # Outside the CUDA graph: the graph reads the working arrays of the matrices
+        for matvec in self._matvec.values():
+            matvec.set_phase(self._phase)
         super().prepare_trigger(t)
 
     def _read_inputs(self):

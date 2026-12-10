@@ -633,8 +633,7 @@ class TestSsrFilterChecks(unittest.TestCase):
         # A periodic model is supported, but needs the loop time step
         with self.assertRaisesRegex(ValueError, 'simul_params'):
             self.make(periodic)
-        filt = self.make(periodic, simul_params=simul_params)
-        self.assertEqual(len(filt._matvec_phases), 2)
+        self.make(periodic, simul_params=simul_params)
 
     def test_output_uses_new_state_inherited(self):
         legacy = SsrFilterData.from_integrator([0.5], target_device_idx=CPU)
@@ -950,7 +949,7 @@ class TestPeriodicTiming(unittest.TestCase):
 
     def test_can_accelerate(self):
         legacy = SsrFilterData.from_integrator([self.G], target_device_idx=CPU)
-        self.assertIsInstance(self.make(self.half_rate_data()).can_accelerate(), str)
+        self.assertIs(self.make(self.half_rate_data()).can_accelerate(), True)
         self.assertIs(self.make(legacy, timed=False).can_accelerate(), True)
         self.assertIs(self.make(legacy, dt=0.002).can_accelerate(), True)
 
@@ -966,9 +965,8 @@ class TestPeriodicTiming(unittest.TestCase):
         for sparse in (None, True, False):
             filt = self.make(data, sparse=sparse)
             if sparse is None:
-                for phase in range(2):
-                    for name in 'ABCD':
-                        self.assertTrue(filt._matvec_phases[phase][name].sparse, (phase, name))
+                for name in 'ABCD':
+                    self.assertTrue(filt._matvec[name].sparse, name)
             log = self.drive(filt, set(values), 6, values=values)
             outs[sparse] = np.array([e['out'] for e in log])
         # Independent recursion: x <- 0.9 x (+ 0.3 u at the frames)
@@ -1774,3 +1772,350 @@ class TestSparseProducts(unittest.TestCase):
         out, _ = run_filter(data, np.ones((3, 1000)), CPU, 0)
         self.assertEqual(out.shape, (3, 1000))
         self.assertTrue(np.all(np.isfinite(out)))
+
+
+def random_periodic_model(T, n, sensor_inputs, command_inputs, p, schedule, seed, device=CPU,
+                          precision=0, output_uses_new_state=True):
+    """
+    Periodic model whose A, B, C, D are all different at each phase, with dense random matrices
+    (states coupled to each other, so that a wrong phase changes the result). B_t and D_t have
+    exact zero columns for the sensors not refreshed at phase t.
+    """
+    rng = np.random.default_rng(seed)
+    m = sum(sensor_inputs) + command_inputs
+    schedule = np.asarray(schedule, dtype=bool)
+    A, B, C, D = [], [], [], []
+    for t in range(T):
+        a = rng.standard_normal((n, n))
+        A.append(0.7 * a / np.abs(np.linalg.eigvals(a)).max())      # spectral radius 0.7
+        b, d = rng.standard_normal((n, m)), rng.standard_normal((p, m))
+        for refreshed, a_, b_ in zip(schedule[t], np.cumsum([0] + list(sensor_inputs))[:-1], sensor_inputs):
+            if not refreshed:
+                b[:, a_:a_ + b_] = 0
+                d[:, a_:a_ + b_] = 0
+        B.append(b)
+        D.append(d)
+        C.append(rng.standard_normal((p, n)))
+    return SsrFilterData.from_phases(A, B, C, D, output_uses_new_state=output_uses_new_state,
+                                     sensor_inputs=list(sensor_inputs), command_inputs=command_inputs,
+                                     sensor_schedule=schedule, target_device_idx=device,
+                                     precision=precision)
+
+
+def periodic_recursion(data, u_log):
+    """
+    Independent float64 recursion with the dense matrices of each phase (model step k has phase
+    k mod T): x <- A_t x + B_t u, y = C_t x_new + D_t u (or C_t x + D_t u), u_log[k] is the full u.
+    """
+    T = data.n_phases
+    dense = [{name: data.to_dense(name, t) for name in 'ABCD'} for t in range(T)]
+    x = np.zeros(dense[0]['A'].shape[0])
+    out = []
+    for k, u in enumerate(u_log):
+        M = dense[k % T]
+        x_new = M['A'] @ x + M['B'] @ u
+        out.append(M['C'] @ (x_new if data.output_uses_new_state else x) + M['D'] @ u)
+        x = x_new
+    return np.array(out)
+
+
+def drive_periodic(data, n_steps, device, precision, accelerate=False, capture_after=1, seed=0,
+                   **filter_kwargs):
+    """
+    Run an SsrFilter of a periodic model for n_steps loop steps (loop time step 1 ms, one model
+    step per loop step, so the phase of step k is k mod T). Each sensor is refreshed with random
+    values exactly at the steps of the sensor_schedule; at the other steps its input is NaN (a
+    stale value must not be used). The applied command, if any, has new random values at every step.
+
+    Returns (out_comm of each step as float64, the full u of each step as float64, the filter,
+    the phase at which the graph was captured, None if not captured).
+    """
+    from iteras.accelerator import Accelerator
+    from iteras.data_objects.accelerator import Accelerator as AcceleratorOptions
+    from iteras.data_objects.sim_params import SimParams
+    from iteras.base_value import BaseValue
+    from iteras.processing_objects.ssr_filter import SsrFilter
+    xp = np if device < 0 else specula.cp
+    dtype = np.float32 if precision == 1 else np.float64
+    T, sizes = data.n_phases, list(data.sensor_inputs)
+    rng = np.random.default_rng(seed)
+    # Rounded to single precision, so that both precisions see the same input
+    values = [rng.standard_normal((n_steps, s)).astype(np.float32).astype(np.float64) for s in sizes]
+    commands = rng.standard_normal((n_steps, data.command_inputs)).astype(np.float32).astype(np.float64)
+
+    filt = SsrFilter(data, simul_params=SimParams(time_step=0.001, total_time=1.0),
+                     target_device_idx=device, precision=precision, **filter_kwargs)
+    sensors = [BaseValue(value=xp.full(s, xp.nan, dtype=dtype), target_device_idx=device) for s in sizes]
+    if len(sensors) == 1:
+        filt.inputs['delta_comm'].set(sensors[0])
+    else:
+        filt.inputs['delta_comm_list'].set(sensors)
+    command = BaseValue(value=xp.zeros(data.command_inputs, dtype=dtype), target_device_idx=device)
+    if data.command_inputs > 0:
+        filt.inputs['in_applied_command'].set(command)
+    if accelerate:
+        Accelerator(AcceleratorOptions(on_error='raise', capture_after=capture_after)).apply([filt])
+    filt.setup()
+
+    out, u_log, captured = [], [], None
+    for step in range(n_steps):
+        t = filt.seconds_to_t(0.001 * step)
+        phase = step % T
+        u = []
+        for s, sensor in enumerate(sensors):
+            if data.sensor_schedule[phase, s]:
+                sensor.value[:] = xp.asarray(values[s][step], dtype=dtype)
+                sensor.generation_time = t
+                u.append(values[s][step])
+            else:
+                sensor.value[:] = xp.nan
+                u.append(np.zeros(sizes[s]))
+        if data.command_inputs > 0:
+            command.value[:] = xp.asarray(commands[step], dtype=dtype)
+            command.generation_time = t
+        u_log.append(np.concatenate(u + [commands[step]]))
+        assert filt.check_ready(t), f'step {step}: not triggered'
+        # prepare_trigger() has put the matrices of the phase of this step into the working
+        # arrays, before the graph is launched (also at a step driven by the clock)
+        assert filt._phase == phase, (step, filt._phase, phase)
+        for name in 'ABCD':
+            matvec = filt._matvec[name]
+            if matvec._dense is not None:
+                np.testing.assert_allclose(cpuArray(matvec._work), data.to_dense(name, phase),
+                                           rtol=1e-6, atol=1e-6, err_msg=f'step {step}, {name}')
+        filt.trigger()
+        filt.post_trigger()
+        if accelerate and captured is None and filt._accel.status == 'accelerated':
+            captured = phase
+        out.append(cpuArray(filt.out_comm.value).astype(np.float64))
+    return np.array(out), np.array(u_log), filt, captured
+
+
+class TestPeriodicCudaGraph(unittest.TestCase):
+    """
+    Periodic models (T > 1) in a CUDA graph: each matrix reads one fixed working array, into which
+    SsrFilter.prepare_trigger() copies, in place, the values of the phase of the step (only for the
+    matrices that change between phases). The results with and without the graph must be equal, and
+    equal to an independent float64 recursion with the dense matrices of each phase.
+    """
+
+    @staticmethod
+    def tol(precision):
+        return 1e-12 if precision == 0 else 1e-6
+
+    def check_graph(self, data, n_steps, precision, capture_after=1, seed=0, expect_capture_phase=None,
+                    **kwargs):
+        """Graph == no graph == recursion. Returns (accelerated filter)."""
+        tol = self.tol(precision)
+        ref, u_log, _, _ = drive_periodic(data, n_steps, 0, precision, seed=seed, **kwargs)
+        with self.assertNoLogs('iteras.accelerator', level='WARNING'):
+            acc, _, filt, captured = drive_periodic(data, n_steps, 0, precision, accelerate=True,
+                                                    capture_after=capture_after, seed=seed, **kwargs)
+        self.assertEqual(filt._accel.status, 'accelerated')
+        self.assertIsNotNone(captured)
+        if expect_capture_phase is not None:
+            self.assertEqual(captured, expect_capture_phase)
+        expected = periodic_recursion(data, u_log)
+        self.assertGreater(np.abs(expected).max(), 0.1)     # not a trivial comparison
+        np.testing.assert_allclose(acc, ref, rtol=tol, atol=tol)
+        np.testing.assert_allclose(ref, expected, rtol=tol, atol=tol)
+        np.testing.assert_allclose(acc, expected, rtol=tol, atol=tol)
+        # The phases make a difference: the output is not that of the phase 0 at all steps
+        T = data.n_phases
+        self.assertFalse(np.allclose(expected[T:2 * T], expected[:T], rtol=1e-3, atol=1e-3))
+        return filt
+
+    # Accelerated == not accelerated == recursion
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_all_matrices_change_every_phase(self):
+        for T in (2, 3):
+            for sparse in (True, False):
+                for precision in (0, 1):
+                    with self.subTest(T=T, sparse=sparse, precision=precision):
+                        data = random_periodic_model(T, 4, [2], 0, 3, np.ones((T, 1)), seed=T,
+                                                     device=0, precision=precision)
+                        filt = self.check_graph(data, 5 * T, precision, sparse=sparse)
+                        for name in 'ABCD':
+                            self.assertFalse(filt._matvec[name].constant)
+                            self.assertEqual(filt._matvec[name].sparse, sparse)
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_automatic_sparse_choice_large_block_diagonal(self):
+        # 200 modes of 2 coupled states, a different filter at each of the 2 phases
+        rng = np.random.default_rng(5)
+        T, n_modes = 2, 200
+        shapes = {'A': (2, 2), 'B': (2, 1), 'C': (1, 2), 'D': (1, 1)}
+        mats = {}
+        for name, shape in shapes.items():
+            mats[name] = []
+            for _ in range(T):
+                blocks = [rng.standard_normal(shape) for _ in range(n_modes)]
+                if name == 'A':
+                    blocks = [0.4 * np.eye(2) + 0.2 * b for b in blocks]    # stable
+                mats[name].append(scipy.sparse.block_diag(blocks).tocsr())
+        A = mats['A']
+        for precision in (0, 1):
+            with self.subTest(precision=precision):
+                data = SsrFilterData.from_phases(A, mats['B'], mats['C'], mats['D'],
+                                                 output_uses_new_state=True, target_device_idx=0,
+                                                 precision=precision)
+                filt = self.check_graph(data, 8, precision, sparse=None)
+                self.assertTrue(all(v.sparse and not v.constant for v in filt._matvec.values()))
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_multirate_two_sensors_with_applied_command(self):
+        # The slow sensor (2 inputs) is refreshed only at phase 1 of 3: zero columns in B_t, D_t at
+        # phases 0 and 2. The applied command (last input) has new values at every step.
+        schedule = [[True, False], [True, True], [True, False]]
+        for output_uses_new_state in (True, False):
+            for sparse in (None, True, False):
+                for precision in (0, 1):
+                    with self.subTest(new_state=output_uses_new_state, sparse=sparse, precision=precision):
+                        data = random_periodic_model(3, 4, [1, 2], 2, 3, schedule, seed=7, device=0,
+                                                     precision=precision,
+                                                     output_uses_new_state=output_uses_new_state)
+                        self.check_graph(data, 15, precision, sparse=sparse)
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_clock_driven_steps_use_their_phase(self):
+        # T = 2, one sensor refreshed at phase 0 only: at the odd steps no sensor is refreshed
+        # (row of the schedule all False) and the filter runs by the clock. B_1 = D_1 = 0, but
+        # A_1 and C_1 differ from A_0, C_0: a graph using the phase of the last frame would be wrong
+        # (drive_periodic checks that prepare_trigger() sets the phase of the step before each trigger)
+        for sparse in (None, True, False):
+            for precision in (0, 1):
+                with self.subTest(sparse=sparse, precision=precision):
+                    data = random_periodic_model(2, 3, [2], 0, 2, [[True], [False]], seed=9,
+                                                 device=0, precision=precision)
+                    filt = self.check_graph(data, 12, precision, sparse=sparse)
+                    self.assertFalse(filt._matvec['A'].constant)
+                    self.assertFalse(filt._matvec['C'].constant)
+                    self.assertFalse(filt._matvec['B'].constant)   # zero at phase 1 only
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_graph_captured_at_any_phase(self):
+        # The graph is captured at the trigger number capture_after + 1, i.e. at the step
+        # capture_after (the first step is 0), of phase capture_after mod T; several periods follow
+        for T in (2, 3):
+            for capture_after in (1, 2, 3, 4):
+                for sparse in (True, False):
+                    with self.subTest(T=T, capture_after=capture_after, sparse=sparse):
+                        data = random_periodic_model(T, 4, [2], 1, 3, np.ones((T, 1)), seed=20 + T,
+                                                     device=0, precision=0)
+                        self.check_graph(data, capture_after + 4 * T, 0, capture_after=capture_after,
+                                         expect_capture_phase=capture_after % T, sparse=sparse)
+
+    # Constant matrices are not copied, the working array is updated in place
+
+    def check_constant_flags(self, device, precision):
+        rng = np.random.default_rng(3)
+        A, C = rng.standard_normal((3, 3)) * 0.2, rng.standard_normal((2, 3))
+        B = [rng.standard_normal((3, 2)) for _ in range(2)]
+        D = [rng.standard_normal((2, 2)) for _ in range(2)]
+        data = SsrFilterData.from_phases([A, A.copy()], B, [C, C.copy()], D, output_uses_new_state=True,
+                                         target_device_idx=device, precision=precision)
+        const = SsrFilterData.from_phases(A, B[0], C, D[0], target_device_idx=device, precision=precision)
+        for sparse in (None, True, False):
+            with self.subTest(device=device, precision=precision, sparse=sparse):
+                _, _, filt, _ = drive_periodic(data, 4, device, precision, sparse=sparse)
+                for name, constant in zip('ABCD', (True, False, True, False)):
+                    matvec = filt._matvec[name]
+                    self.assertIs(matvec.constant, constant, name)
+                    self.assertEqual(matvec._phases is None, constant, name)
+                    if not constant:
+                        self.assertEqual(matvec._phases.shape[0], 2)
+                _, _, filt, _ = drive_periodic(const, 3, device, precision, sparse=sparse)
+                for name in 'ABCD':
+                    self.assertTrue(filt._matvec[name].constant)
+                    self.assertIsNone(filt._matvec[name]._phases)
+
+    def test_constant_matrices_have_no_copies(self):
+        for device, precision, _ in cpu_and_gpu_devices():
+            self.check_constant_flags(device, precision)
+
+    def test_working_array_is_updated_in_place(self):
+        for device, precision, _ in cpu_and_gpu_devices():
+            for sparse in (True, False):
+                with self.subTest(device=device, precision=precision, sparse=sparse):
+                    data = random_periodic_model(2, 3, [2], 0, 2, [[True], [True]], seed=2,
+                                                 device=device, precision=precision)
+                    out, u_log, filt, _ = drive_periodic(data, 1, device, precision, sparse=sparse)
+                    works = {name: m._work for name, m in filt._matvec.items()}
+                    if device >= 0:
+                        pointers = {name: w.data.ptr for name, w in works.items()}
+                    before = {name: cpuArray(w).copy() for name, w in works.items()}
+                    # More steps on the same filter: the phase alternates 0, 1
+                    xp = np if device < 0 else specula.cp
+                    for phase in (1, 0, 1):
+                        filt._phase = phase
+                        for matvec in filt._matvec.values():
+                            matvec.set_phase(phase)
+                        for name, matvec in filt._matvec.items():
+                            self.assertIs(matvec._work, works[name])
+                            if device >= 0:
+                                self.assertEqual(matvec._work.data.ptr, pointers[name])
+                            else:
+                                self.assertTrue(np.shares_memory(matvec._work, works[name]))
+                            # The two phases differ, and the working array holds the current one
+                            np.testing.assert_array_equal(cpuArray(matvec._work),
+                                                          cpuArray(matvec._phases[phase]))
+                            self.assertEqual(np.array_equal(cpuArray(matvec._work), before[name]),
+                                             phase == 0)
+
+    def test_can_accelerate_always_true(self):
+        from iteras.processing_objects.ssr_filter import SsrFilter
+        from iteras.data_objects.sim_params import SimParams
+        data = random_periodic_model(2, 3, [2], 0, 2, [[True], [False]], seed=1)
+        filt = SsrFilter(data, simul_params=SimParams(time_step=0.001, total_time=1.0),
+                         target_device_idx=CPU, precision=0)
+        self.assertIs(filt.can_accelerate(), True)
+
+    # CPU
+
+    def test_cpu_periodic_equals_recursion(self):
+        models = {
+            'all_change': random_periodic_model(3, 4, [2], 0, 3, np.ones((3, 1)), seed=31),
+            'multirate_command': random_periodic_model(3, 4, [1, 2], 2, 3,
+                                                       [[True, False], [True, True], [True, False]], seed=32),
+            'clock_driven': random_periodic_model(2, 3, [2], 0, 2, [[True], [False]], seed=33),
+        }
+        for label, data in models.items():
+            for sparse in (True, False):
+                with self.subTest(model=label, sparse=sparse):
+                    out, u_log, filt, _ = drive_periodic(data, 4 * data.n_phases, CPU, 0, sparse=sparse)
+                    self.assertTrue(all(m.sparse is sparse for m in filt._matvec.values()))
+                    np.testing.assert_allclose(out, periodic_recursion(data, u_log), rtol=1e-12, atol=1e-12)
+
+    def test_model_data_not_modified_by_the_filter(self):
+        # set_phase() writes the CSR of the filter, which must not be a view of the model
+        data = random_periodic_model(3, 4, [1, 2], 1, 3, [[True, False], [True, True], [True, False]],
+                                     seed=41)
+        snapshot = {(name, t): data.to_sparse(name, t).data.copy() for name in 'ABCD' for t in range(3)}
+        for sparse in (True, False):
+            with self.subTest(sparse=sparse):
+                drive_periodic(data, 12, CPU, 0, sparse=sparse)
+                for (name, t), values in snapshot.items():
+                    np.testing.assert_array_equal(data.to_sparse(name, t).data, values, err_msg=f'{name}{t}')
+
+    # Same pattern
+
+    @unittest.skipIf(specula.cp is None, 'Cupy not found')
+    def test_gpu_sparse_phases_must_share_the_pattern(self):
+        # The check is in the GPU sparse path (SparseColumns): the CPU CSR path does not check it.
+        # SsrFilterData gives the phases of a matrix the same pattern, so this is for _MatVec used alone
+        from types import SimpleNamespace
+        from iteras.processing_objects.ssr_filter import _MatVec
+        obj = SimpleNamespace(xp=specula.cp, dtype=np.float32)
+        a = scipy.sparse.csr_matrix(np.array([[1.0, 0.0], [0.0, 2.0]]))
+        same_nnz = scipy.sparse.csr_matrix(np.array([[0.0, 1.0], [2.0, 0.0]]))
+        more_nnz = scipy.sparse.csr_matrix(np.array([[1.0, 1.0], [0.0, 2.0]]))
+        for other in (same_nnz, more_nnz):
+            with self.subTest(nnz=other.nnz):
+                with self.assertRaisesRegex(ValueError, 'same sparsity pattern'):
+                    _MatVec([a, other], obj, sparse=True)
+        # Same pattern, different values: accepted, and not constant
+        scaled = a.copy()
+        scaled.data = 3 * scaled.data
+        matvec = _MatVec([a, scaled], obj, sparse=True)
+        self.assertFalse(matvec.constant)
