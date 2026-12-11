@@ -542,7 +542,17 @@ class ExtendedSource(BaseProcessingObj):
             interp_func = RectBivariateSpline(y_psf, x_psf, cpuArray(psf), kx=1, ky=1)
 
             # Interpolate at desired points (with boundary check), all points in one call
-            valid = (xx_psf >= 0) & (xx_psf < s_psf[1] - 1) & (yy_psf >= 0) & (yy_psf < s_psf[0] - 1)
+            if self.recenter_crop:
+                # Points chosen on the unshifted grid, symmetric about the centre s/2 and 0.5 px inside the
+                # array, so that the grid shifted by the sub-pixel offset (<= 0.5 px) stays inside. The bounds check
+                # on the shifted grid only matters when the window could not follow the spot (offset > 0.5 px).
+                bx = s_psf[1] / 2 - 1.5
+                by = s_psf[0] / 2 - 1.5
+                valid = (np.abs(xx_psf - self._grid_offset[1] - s_psf[1] / 2) <= bx + 1e-9) & \
+                        (np.abs(yy_psf - self._grid_offset[0] - s_psf[0] / 2) <= by + 1e-9) & \
+                        (xx_psf >= 0) & (xx_psf <= s_psf[1] - 1) & (yy_psf >= 0) & (yy_psf <= s_psf[0] - 1)
+            else:
+                valid = (xx_psf >= 0) & (xx_psf < s_psf[1] - 1) & (yy_psf >= 0) & (yy_psf < s_psf[0] - 1)
             flux_percent = interp_func.ev(yy_psf[valid], xx_psf[valid])
             xx_arcsec = xx_arcsec[valid]
             yy_arcsec = yy_arcsec[valid]
@@ -717,20 +727,26 @@ class ExtendedSource(BaseProcessingObj):
                         # Crop PSF (center region, or around the spot with recenter_crop)
                         delta = (npsf_input - npsf_target) // 2
                         if self.recenter_crop:
+                            # The window starting at delta + k has its centre at k + h pixels from the input
+                            # centre, h = -0.5 for an odd npsf_input - npsf_target, 0 otherwise
+                            h = delta - (npsf_input - npsf_target) / 2
+                            k_max = npsf_input - npsf_target - delta     # window inside the input array
                             cy, cx = self._spot_centroid(psf.value)
-                            ky = int(np.clip(np.round(cy), -delta, delta))
-                            kx = int(np.clip(np.round(cx), -delta, delta))
-                            if not self._clip_warned and (abs(np.round(cy)) > delta or abs(np.round(cx)) > delta):
+                            ky_free, kx_free = int(np.round(cy - h)), int(np.round(cx - h))
+                            ky = int(np.clip(ky_free, -delta, k_max))
+                            kx = int(np.clip(kx_free, -delta, k_max))
+                            if not self._clip_warned and (ky, kx) != (ky_free, kx_free):
                                 # the window stops at the array edge: the cut is no longer symmetric
                                 self.logger.warning(
                                     f'recenter_crop: spot centroid ({cy:.1f}, {cx:.1f}) px is further from the centre '
-                                    f'than the crop window can move ({delta} px): the cut is not symmetric about '
-                                    f'the spot (warned once)')
+                                    f'than the crop window can move ({-delta}..{k_max} px): the cut is not symmetric '
+                                    f'about the spot (warned once)')
                                 self._clip_warned = True
-                            self._grid_offset = (cy - ky, cx - kx)
+                            self._crop_shift = (ky + h, kx + h)              # window centre - input centre [px]
+                            self._grid_offset = (cy - ky - h, cx - kx - h)   # spot - window centre [px]
                         else:
                             ky, kx = 0, 0
-                        self._crop_shift = (ky, kx)
+                            self._crop_shift = (0, 0)
                         psf_temp = psf.value[delta + ky:delta + ky + npsf_target,
                                              delta + kx:delta + kx + npsf_target]
                     else:

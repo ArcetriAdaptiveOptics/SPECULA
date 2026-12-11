@@ -542,7 +542,7 @@ class TestExtendedSource(unittest.TestCase):
             d = np.hypot(cpuArray(src.xx_arcsec) - true_c[0], cpuArray(src.yy_arcsec) - true_c[1])
             self.assertLess(float(d.min()), 1e-5, f'{sampling_type}: no sampling point on the spot centroid')
             err_on = np.abs(self._rc_centroid(src) - true_c)
-            np.testing.assert_array_less(err_on, 0.02 * np.abs(true_c),
+            np.testing.assert_array_less(err_on, 0.01 * self.RC_PIXEL_SCALE,
                                          err_msg=f'{sampling_type}: centroid not kept with recenter_crop')
             self._rc_check_coeff_follow_points(src)
 
@@ -591,3 +591,41 @@ class TestExtendedSource(unittest.TestCase):
         src = self._rc_source(target_device_idx, psf, recenter=False)
         self.assertEqual(src._crop_shift, (0, 0))
         self.assertEqual(src._grid_offset, (0.0, 0.0))
+
+    @cpu_and_gpu
+    def test_recenter_crop_cartesian_symmetric_point_set(self, target_device_idx, xp):
+        """CARTESIAN: the same number of points for every spot position, and a point set symmetric about the spot."""
+        rng = np.random.default_rng(3)
+        npoints = set()
+        for cy, cx in rng.uniform(-10, 10, (8, 2)):
+            psf = self._rc_spot(self.RC_N_IN, cy, cx)
+            src = self._rc_source(target_device_idx, psf, recenter=True, sampling_type='CARTESIAN')
+            npoints.add(src.npoints)
+            c = np.array(src._spot_centroid(psf))[::-1] * self.RC_PIXEL_SCALE
+            rel = np.column_stack([cpuArray(src.xx_arcsec) - c[0], cpuArray(src.yy_arcsec) - c[1]])
+            rel = np.round(rel / self.RC_PIXEL_SCALE, 4)
+            np.testing.assert_array_equal(np.array(sorted(map(tuple, rel))), np.array(sorted(map(tuple, -rel))),
+                                          err_msg=f'point set not symmetric about the spot ({cy:.2f}, {cx:.2f})')
+        self.assertEqual(len(npoints), 1, f'number of points changes with the spot position: {npoints}')
+
+    @cpu_and_gpu
+    def test_recenter_crop_odd_size_difference(self, target_device_idx, xp):
+        """Odd N_in - N_crop: the window centre is half a pixel from the input centre, the points must still
+        be at their absolute position (ring centre on the spot, centroid kept)."""
+        for n_in, n_crop in ((160, 61), (161, 60), (160, 60), (161, 61)):
+            psf = self._rc_spot(n_in, 7.3, -12.6)
+            true_c = np.array([-12.6, 7.3]) * self.RC_PIXEL_SCALE
+            for sampling_type in ('POLAR', 'CARTESIAN'):
+                src = self._src(target_device_idx, sampling_type=sampling_type, sampling_lambda_over_d=0.5,
+                                crop_psf=True, recenter_crop=True, initial_psf=np.ones((n_crop, n_crop)))
+                value = BaseValue(value=src.to_xp(psf), target_device_idx=target_device_idx)
+                value.generation_time = 0
+                src.inputs['psf'].set(value)
+                src.check_ready(0)
+                src.prepare_trigger(0)
+                src.trigger()
+                d = np.hypot(cpuArray(src.xx_arcsec) - true_c[0], cpuArray(src.yy_arcsec) - true_c[1])
+                self.assertLess(float(d.min()), 1e-5, f'{n_in}/{n_crop} {sampling_type}: no point on the spot')
+                np.testing.assert_array_less(np.abs(self._rc_centroid(src) - true_c), 0.01 * self.RC_PIXEL_SCALE,
+                                             err_msg=f'{n_in}/{n_crop} {sampling_type}: centroid not kept')
+                self._rc_check_coeff_follow_points(src)
