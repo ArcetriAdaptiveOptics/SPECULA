@@ -42,6 +42,10 @@ class ExtendedSource(BaseProcessingObj):
                                            Required for 'FROM_PSF' source type.
         crop_psf (bool): Whether to crop the PSF to relevant parts defined by initial_psf size.
                          Default is False.
+        recenter_crop (bool): With crop_psf, centre the cut on the spot instead of on the array centre:
+                              the window is cut around the spot centroid and the sampling grid is shifted by the
+                              remaining fraction of a pixel, so the cut is symmetric about the spot for every spot
+                              position. Default is False.
         target_device_idx (int): Index of the target device for computation.
                                  0 is first GPU, -1 is CPU.
         precision (int): Precision for computation (e.g., 32 or 64 bits).
@@ -63,6 +67,7 @@ class ExtendedSource(BaseProcessingObj):
                  initial_psf: Optional[np.ndarray] = None,
                  pixel_scale_psf: Optional[float] = None,
                  crop_psf: bool = False,
+                 recenter_crop: bool = False,
                  target_device_idx: int = None,
                  precision: int = None):
 
@@ -97,6 +102,10 @@ class ExtendedSource(BaseProcessingObj):
             self.psf.value[1, 1] = 1.0  # Default initial PSF is a delta function
         self.pixel_scale_psf = pixel_scale_psf
         self.crop_psf = crop_psf
+        self.recenter_crop = recenter_crop
+        self._crop_shift = (0, 0)           # (y, x) integer pixel shift of the crop window
+        self._grid_offset = (0.0, 0.0)      # (y, x) sub-pixel shift of the sampling grid [pixels]
+        self._clip_warned = False           # the crop window reached the array edge (warned once)
 
         # Validate parameters
         self._validate_parameters()
@@ -134,6 +143,9 @@ class ExtendedSource(BaseProcessingObj):
             if self.pixel_scale_psf is None:
                 raise ValueError("FROM_PSF requires pixel_scale_psf parameter")
 
+        if self.recenter_crop and not (self.source_type == 'FROM_PSF' and self.crop_psf):
+            self.logger.warning("recenter_crop has no effect: it needs source_type 'FROM_PSF' and crop_psf True")
+
     def _is_3d(self) -> bool:
         """Check if this is a 3D extended source"""
         if len(self.layer_height) == 1:
@@ -155,6 +167,15 @@ class ExtendedSource(BaseProcessingObj):
         self.coeff_focus = self.to_xp(result['coeff_focus'], dtype=self.dtype)
         self.coeff_flux = self.to_xp(result['coeff_flux'], dtype=self.dtype)
         self.npoints = len(self.coeff_tiltx)
+
+        # Recentred crop: put the points back to their position in the full PSF
+        if self.source_type == 'FROM_PSF' and self._crop_shift != (0, 0):
+            dy = self._crop_shift[0] * self.pixel_scale_psf
+            dx = self._crop_shift[1] * self.pixel_scale_psf
+            self.xx_arcsec = (self.xx_arcsec + dx).astype(self.dtype)
+            self.yy_arcsec = (self.yy_arcsec + dy).astype(self.dtype)
+            self.coeff_tiltx = self.coeff_tiltx + self._angle_to_tip(dx)
+            self.coeff_tilty = self.coeff_tilty + self._angle_to_tip(dy)
 
         # Apply flux threshold if needed
         if self.flux_threshold > 0:
@@ -507,6 +528,10 @@ class ExtendedSource(BaseProcessingObj):
             yy_arcsec = yy.flatten()
 
             # Convert to PSF pixel coordinates for interpolation
+            # Sub-pixel recentring (recenter_crop): grid centred on the spot
+            xx_arcsec = xx_arcsec + self._grid_offset[1] * self.pixel_scale_psf
+            yy_arcsec = yy_arcsec + self._grid_offset[0] * self.pixel_scale_psf
+
             xx_psf = xx_arcsec / self.pixel_scale_psf + s_psf[0]/2
             yy_psf = yy_arcsec / self.pixel_scale_psf + s_psf[0]/2
 
@@ -516,25 +541,21 @@ class ExtendedSource(BaseProcessingObj):
             y_psf = np.arange(s_psf[0])
             interp_func = RectBivariateSpline(y_psf, x_psf, cpuArray(psf), kx=1, ky=1)
 
-            # Interpolate at desired points (with boundary check)
-            flux_percent = []
-            valid_xx = []
-            valid_yy = []
-
-            for i, _ in enumerate(xx_arcsec):
-                x_coord = xx_psf[i]
-                y_coord = yy_psf[i]
-
-                # Check if coordinates are within PSF bounds
-                if (0 <= x_coord < s_psf[1]-1) and (0 <= y_coord < s_psf[0]-1):
-                    flux_val = float(interp_func(y_coord, x_coord)[0, 0])
-                    flux_percent.append(flux_val)
-                    valid_xx.append(xx_arcsec[i])
-                    valid_yy.append(yy_arcsec[i])
-
-            xx_arcsec = np.array(valid_xx)
-            yy_arcsec = np.array(valid_yy)
-            flux_percent = np.array(flux_percent)
+            # Interpolate at desired points (with boundary check), all points in one call
+            if self.recenter_crop:
+                # Points chosen on the unshifted grid, symmetric about the centre s/2 and 0.5 px inside the
+                # array, so that the grid shifted by the sub-pixel offset (<= 0.5 px) stays inside. The bounds check
+                # on the shifted grid only matters when the window could not follow the spot (offset > 0.5 px).
+                bx = s_psf[1] / 2 - 1.5
+                by = s_psf[0] / 2 - 1.5
+                valid = (np.abs(xx_psf - self._grid_offset[1] - s_psf[1] / 2) <= bx + 1e-9) & \
+                        (np.abs(yy_psf - self._grid_offset[0] - s_psf[0] / 2) <= by + 1e-9) & \
+                        (xx_psf >= 0) & (xx_psf <= s_psf[1] - 1) & (yy_psf >= 0) & (yy_psf <= s_psf[0] - 1)
+            else:
+                valid = (xx_psf >= 0) & (xx_psf < s_psf[1] - 1) & (yy_psf >= 0) & (yy_psf < s_psf[0] - 1)
+            flux_percent = interp_func.ev(yy_psf[valid], xx_psf[valid])
+            xx_arcsec = xx_arcsec[valid]
+            yy_arcsec = yy_arcsec[valid]
 
         elif self.sampling_type == 'POLAR':
             # Polar sampling similar to IDL version
@@ -549,22 +570,19 @@ class ExtendedSource(BaseProcessingObj):
             else:
                 idx_rings = np.arange(len(r_pol))
 
-            npoint_tot = int(np.sum(na_pol[idx_rings]))
-            pol_coords = np.zeros((2, npoint_tot))
-
-            ka_pol = 0
-            for ia_pol in idx_rings:
-                for ja_pol in range(int(na_pol[ia_pol])):
-                    pol_coords[0, ka_pol] = 360.0 / na_pol[ia_pol] * ja_pol  # angle
-                    pol_coords[1, ka_pol] = ia_pol * s_psf[0] / (2 * len(na_pol) - 1)  # radius
-                    ka_pol += 1
+            # Ring by ring: na_pol[ia] points at angles 360 / na_pol[ia] * ja, radius ia * s / (2 n - 1)
+            na_sel = na_pol[idx_rings]
+            ring = np.repeat(idx_rings, na_sel)
+            ja = np.concatenate([np.arange(n) for n in na_sel])
+            angles_deg = 360.0 / np.repeat(na_sel, na_sel) * ja
+            radii = ring * s_psf[0] / (2 * len(na_pol) - 1)
 
             # Convert polar to rectangular coordinates
-            angles_rad = np.deg2rad(pol_coords[0, :])
-            radii = pol_coords[1, :]
+            angles_rad = np.deg2rad(angles_deg)
 
-            xx_interpol = radii * np.cos(angles_rad)
-            yy_interpol = radii * np.sin(angles_rad)
+            # Sub-pixel recentring (recenter_crop): rings centred on the spot
+            xx_interpol = radii * np.cos(angles_rad) + self._grid_offset[1]
+            yy_interpol = radii * np.sin(angles_rad) + self._grid_offset[0]
 
             # Convert to arcsec
             xx_arcsec = xx_interpol * self.pixel_scale_psf
@@ -582,9 +600,7 @@ class ExtendedSource(BaseProcessingObj):
             x_clipped = np.clip(xx_interpol, 0, s_psf[1] - 1)
             y_clipped = np.clip(yy_interpol, 0, s_psf[0] - 1)
 
-            flux_percent = np.array(
-                [float(interp_func(yc, xc)[0, 0]) for xc, yc in zip(x_clipped, y_clipped)]
-            )
+            flux_percent = interp_func.ev(y_clipped, x_clipped)
 
         else:
             raise ValueError(f"FROM_PSF sampling type {self.sampling_type} not implemented")
@@ -623,32 +639,32 @@ class ExtendedSource(BaseProcessingObj):
         coeff_focus_all = []
         coeff_flux_all = []
 
+        # The 2D pattern does not depend on the layer: compute it once
+        layer_result = {k: np.asarray(v, dtype=float) for k, v in self._compute_2d().items()}
+
         # Process each layer
         for i in range(n_layers):
             # Compute focus coefficient for this layer
             focus_coeff = self._compute_focus_coefficient(self.layer_height[i])
 
-            # Compute 2D pattern for this layer
-            layer_result = self._compute_2d()
-
             # Add tip/tilt offset if specified
             tt_offset = self.tt_profile[i] if self.tt_profile is not None else [0.0, 0.0]
 
             # Accumulate results
-            xx_arcsec_all.extend(layer_result['xx_arcsec'] + tt_offset[0])
-            yy_arcsec_all.extend(layer_result['yy_arcsec'] + tt_offset[1])
-            coeff_tiltx_all.extend(layer_result['coeff_tiltx'] + self._angle_to_tip(tt_offset[0]))
-            coeff_tilty_all.extend(layer_result['coeff_tilty'] + self._angle_to_tip(tt_offset[1]))
-            coeff_focus_all.extend(np.full(len(layer_result['coeff_focus']), focus_coeff))
-            coeff_flux_all.extend(layer_result['coeff_flux'] * self.intensity_profile[i])
+            xx_arcsec_all.append(layer_result['xx_arcsec'] + tt_offset[0])
+            yy_arcsec_all.append(layer_result['yy_arcsec'] + tt_offset[1])
+            coeff_tiltx_all.append(layer_result['coeff_tiltx'] + self._angle_to_tip(tt_offset[0]))
+            coeff_tilty_all.append(layer_result['coeff_tilty'] + self._angle_to_tip(tt_offset[1]))
+            coeff_focus_all.append(np.full(len(layer_result['coeff_focus']), focus_coeff))
+            coeff_flux_all.append(layer_result['coeff_flux'] * self.intensity_profile[i])
 
         return {
-            'xx_arcsec': np.array(xx_arcsec_all),
-            'yy_arcsec': np.array(yy_arcsec_all),
-            'coeff_tiltx': np.array(coeff_tiltx_all),
-            'coeff_tilty': np.array(coeff_tilty_all),
-            'coeff_focus': np.array(coeff_focus_all),
-            'coeff_flux': np.array(coeff_flux_all)
+            'xx_arcsec': np.concatenate(xx_arcsec_all),
+            'yy_arcsec': np.concatenate(yy_arcsec_all),
+            'coeff_tiltx': np.concatenate(coeff_tiltx_all),
+            'coeff_tilty': np.concatenate(coeff_tilty_all),
+            'coeff_focus': np.concatenate(coeff_focus_all),
+            'coeff_flux': np.concatenate(coeff_flux_all)
         }
 
     def _angle_to_tip(self, angle_arcsec: float | np.ndarray) -> float | np.ndarray:
@@ -699,7 +715,8 @@ class ExtendedSource(BaseProcessingObj):
         """Update PSF if new data is available and recompute if needed"""
         if self.source_type == 'FROM_PSF':
             psf = self.local_inputs.get('psf')
-            if np.sum(self.xp.abs(psf.value)) > 0:
+            # no 'psf' input connected (e.g. calibration with inputs: {}): static source from initial_psf
+            if psf is not None and np.sum(self.xp.abs(psf.value)) > 0:
                 if self.crop_psf:
                     npsf_input = psf.value.shape[0]
                     npsf_target = self.psf.value.shape[0]
@@ -707,9 +724,31 @@ class ExtendedSource(BaseProcessingObj):
                     if npsf_input == npsf_target:
                         psf_temp = psf.value
                     elif npsf_target < npsf_input:
-                        # Crop PSF (center region)
+                        # Crop PSF (center region, or around the spot with recenter_crop)
                         delta = (npsf_input - npsf_target) // 2
-                        psf_temp = psf.value[delta:delta+npsf_target, delta:delta+npsf_target]
+                        if self.recenter_crop:
+                            # The window starting at delta + k has its centre at k + h pixels from the input
+                            # centre, h = -0.5 for an odd npsf_input - npsf_target, 0 otherwise
+                            h = delta - (npsf_input - npsf_target) / 2
+                            k_max = npsf_input - npsf_target - delta     # window inside the input array
+                            cy, cx = self._spot_centroid(psf.value)
+                            ky_free, kx_free = int(np.round(cy - h)), int(np.round(cx - h))
+                            ky = int(np.clip(ky_free, -delta, k_max))
+                            kx = int(np.clip(kx_free, -delta, k_max))
+                            if not self._clip_warned and (ky, kx) != (ky_free, kx_free):
+                                # the window stops at the array edge: the cut is no longer symmetric
+                                self.logger.warning(
+                                    f'recenter_crop: spot centroid ({cy:.1f}, {cx:.1f}) px is further from the centre '
+                                    f'than the crop window can move ({-delta}..{k_max} px): the cut is not symmetric '
+                                    f'about the spot (warned once)')
+                                self._clip_warned = True
+                            self._crop_shift = (ky + h, kx + h)              # window centre - input centre [px]
+                            self._grid_offset = (cy - ky - h, cx - kx - h)   # spot - window centre [px]
+                        else:
+                            ky, kx = 0, 0
+                            self._crop_shift = (0, 0)
+                        psf_temp = psf.value[delta + ky:delta + ky + npsf_target,
+                                             delta + kx:delta + kx + npsf_target]
                     else:
                         # Pad PSF with zeros
                         psf_temp = self.xp.zeros((npsf_target, npsf_target), dtype=self.dtype)
@@ -721,6 +760,15 @@ class ExtendedSource(BaseProcessingObj):
                 self.psf.set_value(psf_temp)
                 self.compute()  # Recompute all coefficients with new PSF
                 self.outputs['coeff'].generation_time = self.current_time
+
+    def _spot_centroid(self, psf):
+        """Spot centroid [pixels] relative to the array centre (pixel n/2)."""
+        p = self.xp.asarray(psf, dtype=self.xp.float64)
+        n = p.shape[0]
+        idx = self.xp.arange(n, dtype=self.xp.float64)
+        tot = p.sum()
+        return (float(p.sum(axis=1) @ idx / tot) - n / 2,
+                float(p.sum(axis=0) @ idx / tot) - n / 2)
 
     def plot_source(self):
         """Plot the extended source distribution"""

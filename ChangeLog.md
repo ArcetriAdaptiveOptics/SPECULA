@@ -58,9 +58,11 @@ Entries are short; the PR linked to each one has the details.
 - `AtmoPropagation` with `doFresnel=True`: atmospheric layers act on the whole padded grid, and downwards the field fills the grid (#935)
 - `PowerLoss`: with Fresnel propagation the received power is the intensity in the receiver plane; new `receiver_diameter` (default: point receiver) (#935)
 - `AtmoInfiniteEvolutionUpDown`: `wind_direction` must be constant (a change raises a `ValueError`); the wind speed can vary freely only if the smaller of `extra_delta_time_down`/`extra_delta_time_up` is 0, otherwise a speed change that moves the earliest view backwards raises a `ValueError` (#945)
+- `ExtendedSource`: new `recenter_crop` (with `crop_psf` and `FROM_PSF`, default `False`): the PSF window is cut around the spot centroid and the sampling grid is shifted by the remaining sub-pixel offset, so the cut is symmetric about the spot and the points keep their absolute position (#948)
 
 ### Other
 
+- `ExtendedSource`: faster `FROM_PSF` sources ; `trigger()` keeps the initial source when no `psf` input is connected (#948)
 - Fixed `AtmoInfiniteEvolutionUpDown`: the screens moved at twice the wind speed when `extra_delta_time_up` < `extra_delta_time_down`, and the up/down time offset was lost after the first step otherwise. Both lists are now views of the same screen at their own times, with one persistent screen per list (#945)
 - Documentation: installation page review: any conda distribution (Anaconda, Miniconda or Miniforge), pip extras and MPI, pycairo pin of orthogram, no `conda update --all` (#942)
 - Documentation: new page "Loop delay": how to set the delay of a loop, also in multi-rate (delay to add = total delay − sensor integration time); filter `delay` counted in filter triggers, `:-1` one time step; with tests of the delay units and of the stability limits (#930, #938)
