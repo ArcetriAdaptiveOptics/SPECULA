@@ -71,8 +71,10 @@ class PeriodicSparseMatrix:
         return self.data.shape[0]
 
     def phase(self, t):
-        """The matrix of phase t, as a scipy.sparse CSR matrix."""
-        return scipy.sparse.csr_matrix((self.data[t], self.indices, self.indptr), shape=self.shape)
+        """The matrix of phase t, as a scipy.sparse CSR matrix (a copy: changing it does not change
+        this object, whose phases must keep the same pattern and the checks of SsrFilterData)."""
+        return scipy.sparse.csr_matrix((self.data[t], self.indices, self.indptr), shape=self.shape,
+                                       copy=True)
 
     def to_dense(self, t):
         """The matrix of phase t, as a dense numpy array."""

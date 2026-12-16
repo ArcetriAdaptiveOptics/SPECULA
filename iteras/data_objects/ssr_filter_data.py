@@ -85,9 +85,10 @@ class SsrFilterData(BaseDataObj):
                  C,
                  D,
                  n_modes=None,
-                 output_uses_new_state: bool=True,
                  target_device_idx: int=None,
-                 precision: int=None):
+                 precision: int=None,
+                 *,
+                 output_uses_new_state: bool=True):
         """
         :class:`~iteras.data_objects.ssr_filter_data.SsrFilterData`
 
@@ -257,6 +258,7 @@ class SsrFilterData(BaseDataObj):
     def to_sparse(self, name, phase=0):
         """
         One of the system matrices at one phase, as a scipy.sparse CSR matrix (float64).
+        It is a copy: changing it does not change the model.
 
         Parameters
         ----------

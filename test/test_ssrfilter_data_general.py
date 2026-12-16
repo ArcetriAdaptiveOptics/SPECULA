@@ -131,6 +131,30 @@ class TestReadOnlyAndAccess(unittest.TestCase):
             data.to_sparse('A', -1)
 
 
+class TestToSparseIsACopy(unittest.TestCase):
+
+    def test_editing_returned_matrix_does_not_change_model(self):
+        # B_0 has an exact zero in the column of sensor 1 (not refreshed at phase 0), but the slot
+        # exists in the common pattern because B_1 is non-zero there.
+        given, dense, kwargs = general_system()
+        data = SsrFilterData.from_phases(given['A'], given['B'], given['C'], given['D'],
+                                         target_device_idx=CPU, **kwargs)
+        before = [data.to_dense('B', t).copy() for t in range(2)]
+        self.assertEqual(before[0][0, 2], 0.0)
+        self.assertNotEqual(before[1][0, 2], 0.0)
+
+        M = data.to_sparse('B', 0)
+        M.data[:] = 99.0
+        M.indices[:] = 0
+        M.indptr[:] = 0
+
+        for t in range(2):
+            np.testing.assert_array_equal(data.to_dense('B', t), before[t])
+            np.testing.assert_array_equal(data.to_sparse('B', t).toarray(), before[t])
+        np.testing.assert_array_equal(data.to_dense('B', 0), dense['B'][0])
+        np.testing.assert_array_equal(data.to_dense('B', 1), dense['B'][1])
+
+
 class TestFromPhasesMetadata(unittest.TestCase):
 
     def build(self, mutate=None, **overrides):
@@ -156,6 +180,16 @@ class TestFromPhasesMetadata(unittest.TestCase):
         d = SsrFilterData([np.array([[0.5]])], [np.array([[1.0]])], [np.array([[1.0]])],
                           [np.array([[0.0]])], target_device_idx=CPU)
         self.assertTrue(d.output_uses_new_state)
+
+    def test_positional_args_follow_upstream_signature(self):
+        # (A, B, C, D, n_modes, target_device_idx, precision): output_uses_new_state is keyword-only
+        d = SsrFilterData([0.5], [1.0], [1.0], [0.0], None, CPU, 1)
+        self.assertEqual(d.target_device_idx, CPU)
+        self.assertEqual(d.precision, 1)
+        self.assertEqual(d.dtype, np.float32)
+        self.assertTrue(d.output_uses_new_state)
+        with self.assertRaises(TypeError):
+            SsrFilterData([0.5], [1.0], [1.0], [0.0], None, CPU, 1, False)
 
     def test_general_system_accepted(self):
         data = self.build()
