@@ -62,6 +62,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### Other
 
+- Fixed the filters (`BaseFilter`) with a `gain_mod` input that has no value yet, e.g. connected with `:-1` before the first output of its source: the gains were set to NaN, now they stay at 1 (#947)
 - `ExtendedSource`: faster `FROM_PSF` sources ; `trigger()` keeps the initial source when no `psf` input is connected (#948)
 - Fixed `AtmoInfiniteEvolutionUpDown`: the screens moved at twice the wind speed when `extra_delta_time_up` < `extra_delta_time_down`, and the up/down time offset was lost after the first step otherwise. Both lists are now views of the same screen at their own times, with one persistent screen per list (#945)
 - Documentation: installation page review: any conda distribution (Anaconda, Miniconda or Miniforge), pip extras and MPI, pycairo pin of orthogram, no `conda update --all` (#942)

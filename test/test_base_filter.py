@@ -68,3 +68,22 @@ class TestBaseFilter:
         filt.prepare_trigger(0)
         assert list(filt._gain_mod) == [1, 1, 1]
 
+
+    def test_gain_mod_without_value_counts_as_not_connected(self):
+        from specula.base_value import BaseValue
+        filt = DummyFilter(nfilter=3, delay=0, target_device_idx=-1)
+        gain_mod = BaseValue(value=None, target_device_idx=-1)
+        filt.local_inputs = {'delta_comm': BaseValue(value=specula.np.ones(3), target_device_idx=-1),
+                             'gain_mod': gain_mod}
+        # Connected but the source has not produced its first output yet: no NaN
+        filt.prepare_trigger(0)
+        assert list(filt._gain_mod) == [1, 1, 1]
+        assert specula.np.all(specula.np.isfinite(filt._gain_mod))
+        # First output of the source arrives
+        gain_mod.value = specula.np.ones(1) * 0.5
+        filt.prepare_trigger(0)
+        assert list(filt._gain_mod) == [0.5, 0.5, 0.5]
+        # The value disappears again: back to 1, as with an unconnected input
+        gain_mod.value = None
+        filt.prepare_trigger(0)
+        assert list(filt._gain_mod) == [1, 1, 1]
