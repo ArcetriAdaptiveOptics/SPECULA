@@ -14,9 +14,20 @@ class BaseFilter(BaseProcessingObj):
     def __init__(self,
                  nfilter: int,
                  delay: float = 0,
+                 n_inputs: int = None,
                  target_device_idx=None,
                  precision=None):
         """
+        Parameters
+        ----------
+        nfilter : int
+            Size of the outputs (out_comm, out_comm_no_delay).
+        delay : float
+            Output delay, in filter triggers.
+        n_inputs : int, optional
+            Size of the delta_comm and gain_mod inputs. Default: nfilter (one
+            input per output). Different for multi-input, multi-output filters.
+
         Notes
         -----
         Provides common functionality for:
@@ -31,6 +42,7 @@ class BaseFilter(BaseProcessingObj):
 
         self.delay = delay if delay is not None else 0
         self._nfilter = nfilter
+        self._n_inputs = nfilter if n_inputs is None else n_inputs
         self._triggered = False
 
         # Set up delay buffer
@@ -83,27 +95,40 @@ class BaseFilter(BaseProcessingObj):
 
     def prepare_trigger(self, t):
         super().prepare_trigger(t)
+        self._read_inputs()
 
+        # Update delay buffer
+        if self.delay > 0:
+            self.output_buffer[:, 1:] = self.output_buffer[:, :-1]
+
+    def _read_inputs(self):
+        """
+        Copy the inputs (delta_comm, gain_mod) into the arrays used by trigger_code().
+        Derived classes with other inputs override this method, and keep the delay
+        buffer of prepare_trigger().
+        """
+        self._read_delta_comm()
+        self._read_gain_mod()
+
+    def _read_delta_comm(self):
+        """Copy delta_comm into self.delta_comm (allocated at the first call)."""
         # Process delta_comm input. The inputs are copied into the same arrays at
         # each step: the CUDA graph of a accelerated object keeps using them
         delta_comm = self.local_inputs['delta_comm'].value
         delta_comm_array = self.xp.atleast_1d(self.xp.asarray(delta_comm, dtype=self.dtype)).ravel()
 
         # Validate/broadcast delta_comm size
-        if delta_comm_array.size != self._nfilter and delta_comm_array.size != 1:
+        if delta_comm_array.size != self._n_inputs and delta_comm_array.size != 1:
             raise ValueError(f"Input delta_comm has size {delta_comm_array.size} "
-                             f"but filter expects {self._nfilter} inputs")
+                             f"but filter expects {self._n_inputs} inputs")
         if self.delta_comm is None:
-            self.delta_comm = self.xp.empty(self._nfilter, dtype=self.dtype)
+            self.delta_comm = self.xp.empty(self._n_inputs, dtype=self.dtype)
         self.delta_comm[:] = delta_comm_array
 
-        # Update delay buffer
-        if self.delay > 0:
-            self.output_buffer[:, 1:] = self.output_buffer[:, :-1]
-
-        # Process gain_mod input
+    def _read_gain_mod(self):
+        """Copy gain_mod into self._gain_mod, or set it to 1 if not connected."""
         if self._gain_mod is None:
-            self._gain_mod = self.xp.ones(self._nfilter, dtype=self.dtype)
+            self._gain_mod = self.xp.ones(self._n_inputs, dtype=self.dtype)
         # A gain_mod without a value yet (e.g. connected with ":-1", before the first
         # output of its source) counts as not connected: asarray(None) would give NaN
         gain_mod_input = self.local_inputs['gain_mod']
@@ -112,9 +137,9 @@ class BaseFilter(BaseProcessingObj):
             gain_mod_array = self.xp.atleast_1d(self.xp.asarray(gain_mod, dtype=self.dtype)).ravel()
 
             # Validate/broadcast gain_mod size
-            if gain_mod_array.size != self._nfilter and gain_mod_array.size != 1:
+            if gain_mod_array.size != self._n_inputs and gain_mod_array.size != 1:
                 raise ValueError(f"gain_mod size {gain_mod_array.size} doesn't match "
-                                 f"nfilter {self._nfilter}")
+                                 f"the {self._n_inputs} inputs")
             self._gain_mod[:] = gain_mod_array
             self._gain_mod_from_input = True
         elif self._gain_mod_from_input:

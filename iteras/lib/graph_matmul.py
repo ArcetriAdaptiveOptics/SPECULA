@@ -347,6 +347,27 @@ class SparseColumns:
         w[k, cols] = vals
         return cls(xp.asarray(idx), xp.asarray(w), xp)
 
+    @classmethod
+    def from_scipy(cls, m, xp, dtype=None):
+        """
+        The SparseColumns form of the scipy.sparse matrix m (r, n), with all its
+        stored elements (explicit zeros included), in *dtype* (default: the
+        dtype of m). For y = M x, use the transposed matrix: m = M.T.
+        """
+        import scipy.sparse
+        csc = scipy.sparse.csc_matrix(m)
+        csc.sort_indices()                                  # row order within each column
+        n = csc.shape[1]
+        counts = np.diff(csc.indptr)                        # (n,) elements per column
+        kmax = max(int(counts.max()) if n > 0 else 0, 1)
+        cols = np.repeat(np.arange(n), counts)              # (nnz,) column of each element
+        k = np.arange(csc.nnz) - csc.indptr[cols]           # (nnz,) position in its column
+        idx = np.zeros((kmax, n), dtype=np.int32)
+        w = np.zeros((kmax, n), dtype=csc.dtype if dtype is None else dtype)
+        idx[k, cols] = csc.indices
+        w[k, cols] = csc.data
+        return cls(xp.asarray(idx), xp.asarray(w), xp)
+
     def vecmat(self, v):
         """v @ M for a vector v (r,)"""
         xp = self.xp

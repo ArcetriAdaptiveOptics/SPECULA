@@ -47,26 +47,34 @@ class SsrFilterData(BaseDataObj):
       steps. B_t and D_t must have exact zeros in the columns of a sensor not
       refreshed at phase t (design functions must write them as zeros).
 
-    **Phases and stability.** Phase t = k mod T, with k counted in loop steps. Stability is decided by
-    the eigenvalues of the monodromy matrix A_{T-1} ... A_1 A_0, not of each
+    **Phases and stability.** Phase t = k mod T, with k the step of the model
+    (``SsrFilter`` ``dt``, the loop time step by default). Stability is decided
+    by the eigenvalues of the monodromy matrix A_{T-1} ... A_1 A_0, not of each
     A_t (see :meth:`get_eigenvalues`).
 
-    **Timing contract** (provisional until SsrFilter runs the general case):
+    **Timing contract** (as run by ``SsrFilter``, checked in closed loop by
+    ``test/test_ssr_filter_closed_loop.py``):
 
+    - Steps and phases. Model step k ends at the end of a sensor frame of the
+      same ``dt`` and ``start_time`` (as the CCD); its phase is k mod T, so
+      phase 0 is the first step after ``start_time``. The sensors refreshed at
+      that step must be exactly the True entries of ``sensor_schedule[t]``,
+      otherwise ``SsrFilter`` raises an error. Basic use (T = 1, no ``dt``):
+      the model step is the sensor frame, ``SsrFilter`` runs when all its
+      sensors are refreshed.
     - Delays. With an integrating WFS and an integer ``SsrFilter`` delay d
-      (counted in filter triggers, i.e. sensor frames), the command-to-measurement
-      model of the loop is z^-(d+1) frames: one frame of WFS integration, the
-      DM updated at the start of an exposure. A model that already contains
-      delay states in A must be run with d = 0, otherwise the delay is counted
-      twice. A fractional d interpolates two consecutive commands, as the mean
+      (counted in model steps, i.e. sensor frames), the command-to-measurement
+      model of the loop is z^-(d+1) steps: one step of WFS integration, the
+      DM updated at the start of an exposure. d is the latency of the system:
+      it must be the one assumed in the design of the controller. States of
+      past commands in the model (e.g. in an LQG controller) model the plant
+      and do not delay the output: they do not replace d. A fractional d interpolates two consecutive commands, as the mean
       seen by the WFS; the science path also sees the difference between them
       (intra-frame ripple), which this model does not include.
     - Applied command. Connected with ``:-1``, it is at step k the command
       applied at step k-1. ``DM.out_clipped_command`` is in actuator space when
       the DM has an ``m2c`` matrix: a modal controller needs it projected on
       its modes (``SoftLimiter.out_comm`` is already modal).
-    - Phase of the first step, and how the sensors refreshed at a step are
-      matched to ``sensor_schedule``: defined by ``SsrFilter``, not stored here.
 
     **Construction:**
 
@@ -85,10 +93,9 @@ class SsrFilterData(BaseDataObj):
                  C,
                  D,
                  n_modes=None,
+                 output_uses_new_state: bool=True,
                  target_device_idx: int=None,
-                 precision: int=None,
-                 *,
-                 output_uses_new_state: bool=True):
+                 precision: int=None):
         """
         :class:`~iteras.data_objects.ssr_filter_data.SsrFilterData`
 

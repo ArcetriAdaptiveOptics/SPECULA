@@ -87,3 +87,51 @@ class TestBaseFilter:
         gain_mod.value = None
         filt.prepare_trigger(0)
         assert list(filt._gain_mod) == [1, 1, 1]
+
+    def test_n_inputs_default_is_nfilter(self):
+        filt = DummyFilter(nfilter=3, target_device_idx=-1)
+        assert filt._n_inputs == 3
+
+    def test_n_inputs_different_from_nfilter(self):
+        filt = DummyFilter(nfilter=3, n_inputs=2, target_device_idx=-1)
+        assert filt.out_comm.value.shape == (3,)
+        assert filt.output_buffer.shape[0] == 3
+        filt.local_inputs = {'delta_comm': BaseValue(value=specula.np.ones(3), target_device_idx=-1),
+                             'gain_mod': None}
+        with pytest.raises(ValueError, match='delta_comm has size 3 but filter expects 2 inputs'):
+            filt.prepare_trigger(0)
+        filt.local_inputs['delta_comm'] = BaseValue(value=specula.np.ones(2), target_device_idx=-1)
+        filt.local_inputs['gain_mod'] = BaseValue(value=specula.np.ones(3), target_device_idx=-1)
+        with pytest.raises(ValueError, match='the 2 inputs'):
+            filt.prepare_trigger(0)
+        filt.local_inputs['gain_mod'] = None
+        filt.prepare_trigger(0)
+        assert filt.delta_comm.shape == (2,)
+        assert filt._gain_mod.shape == (2,)
+
+    def test_read_inputs_hook_and_delay_shift(self):
+        class HookFilter(BaseFilter):
+            """Takes its input from an attribute, with no delta_comm input"""
+            source = 0.0
+
+            def _read_inputs(self):
+                self.delta_comm = self.xp.full(self._nfilter, self.source, dtype=self.dtype)
+
+            def trigger_code(self):
+                self.output_buffer[:, 0] = self.delta_comm
+
+            def reset_states(self):
+                super().reset_states()
+
+        filt = HookFilter(nfilter=2, delay=1, target_device_idx=-1)
+        outs = []
+        for t, value in enumerate([5.0, 7.0, 9.0], start=1):
+            filt.source = value
+            filt.inputs_changed = True  # no connected inputs to set it
+            filt.prepare_trigger(t)
+            filt.trigger_code()
+            filt.post_trigger()
+            outs.append(filt.out_comm.value.copy())
+        # delay=1: the output appears one trigger later
+        assert [list(o) for o in outs] == [[0, 0], [5, 5], [7, 7]]
+        assert list(filt.out_comm_no_delay.value) == [9, 9]
