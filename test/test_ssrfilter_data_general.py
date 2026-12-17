@@ -210,16 +210,6 @@ class TestFromPhasesMetadata(unittest.TestCase):
                           [np.array([[0.0]])], target_device_idx=CPU)
         self.assertTrue(d.output_uses_new_state)
 
-    def test_positional_args_follow_upstream_signature(self):
-        # (A, B, C, D, n_modes, target_device_idx, precision): output_uses_new_state is keyword-only
-        d = SsrFilterData([0.5], [1.0], [1.0], [0.0], None, CPU, 1)
-        self.assertEqual(d.target_device_idx, CPU)
-        self.assertEqual(d.precision, 1)
-        self.assertEqual(d.dtype, np.float32)
-        self.assertTrue(d.output_uses_new_state)
-        with self.assertRaises(TypeError):
-            SsrFilterData([0.5], [1.0], [1.0], [0.0], None, CPU, 1, False)
-
     def test_general_system_accepted(self):
         data = self.build()
         self.assertEqual((data.total_states, data.n_inputs, data.n_outputs, data.n_phases), (3, 4, 2, 2))
@@ -2279,6 +2269,40 @@ class TestPeriodicCudaGraph(unittest.TestCase):
         scaled.data = 3 * scaled.data
         matvec = _MatVec([a, scaled], obj, sparse=True)
         self.assertFalse(matvec.constant)
+
+
+class TestYamlParameters(unittest.TestCase):
+    """Simul checks the YAML keys against getfullargspec(__init__).args: keyword-only parameters are rejected."""
+
+    def test_all_options_from_yaml(self):
+        import yaml
+        from specula.simul import Simul
+        n = 10  # 10 states: a default sparse=None would choose a sparse A (1 entry per row)
+        with tempfile.TemporaryDirectory() as tmp:
+            params = {
+                'main': {'class': 'SimulParams', 'root_dir': tmp, 'total_time': 0.010, 'time_step': 0.001},
+                'gen': {'class': 'ScheduleGenerator', 'scheduled_values': [[1.0]], 'scheduled_times': [],
+                        'modes_per_group': 1, 'target_device_idx': -1, 'precision': 0},
+                'sensor': {'class': 'WindowedIntegration', 'simul_params_ref': 'main', 'n_elem': 1,
+                           'dt': 0.002, 'update_time_on_dt': True, 'inputs': {'input': 'gen.output'}},
+                'model': {'class': 'SsrFilterData', 'A': np.eye(n).tolist(), 'B': np.full((n, 1), 0.5).tolist(),
+                          'C': np.ones((1, n)).tolist(), 'D': [[0.0]], 'output_uses_new_state': False,
+                          'target_device_idx': -1, 'precision': 0},
+                'filter': {'class': 'SsrFilter', 'ssr_filter_data_ref': 'model', 'simul_params_ref': 'main',
+                           'dt': 0.002, 'start_time': 0.0, 'sparse': False, 'delay': 0,
+                           'target_device_idx': -1, 'precision': 0,
+                           'inputs': {'delta_comm': 'sensor.output'}},
+            }
+            path = os.path.join(tmp, 'params.yml')
+            with open(path, 'w') as f:
+                yaml.dump(params, f)
+            sim = Simul(path, speed_report=False)
+            sim.run()
+            filt = sim.objs['filter']
+            self.assertIs(sim.objs['model'].output_uses_new_state, False)
+            self.assertIs(filt.output_uses_new_state, False)
+            self.assertEqual(filt._dt, filt.seconds_to_t(0.002))
+            self.assertIs(filt._matvec['A'].sparse, False)
 
 
 if __name__ == '__main__':

@@ -93,10 +93,9 @@ class SsrFilterData(BaseDataObj):
                  C,
                  D,
                  n_modes=None,
+                 output_uses_new_state: bool=True,
                  target_device_idx: int=None,
-                 precision: int=None,
-                 *,
-                 output_uses_new_state: bool=True):
+                 precision: int=None):
         """
         :class:`~iteras.data_objects.ssr_filter_data.SsrFilterData`
 

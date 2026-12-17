@@ -17,7 +17,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### Interface changes
 
-- `SsrFilterData`: general multi-input, multi-output and periodic (T phases) state-space systems, stored sparse in float64; new `from_phases()` (input blocks per sensor and for the applied command, sensor schedule, `output_uses_new_state` stored with the model, keyword-only in the constructor), `to_sparse()` / `to_dense()` (copies), eigenvalues and stability block by block, with the monodromy matrix for T > 1. Files are saved in format version 2 (version-1 files are still read). `A`, `B`, `C`, `D` now return read-only numpy float64 arrays, for T = 1 only; with `n_modes`, an error if A, B, C, D do not have one template per group (#944)
+- `SsrFilterData`: general multi-input, multi-output and periodic (T phases) state-space systems, stored sparse in float64; new `from_phases()` (input blocks per sensor and for the applied command, sensor schedule, `output_uses_new_state` stored with the model), `to_sparse()` / `to_dense()` (copies), eigenvalues and stability block by block, with the monodromy matrix for T > 1. Files are saved in format version 2 (version-1 files are still read). `A`, `B`, `C`, `D` now return read-only numpy float64 arrays, for T = 1 only; with `n_modes`, an error if A, B, C, D do not have one template per group (#944)
 - `SsrFilter`: runs the general `SsrFilterData`: multi-input, multi-output and periodic systems (model time step `dt` / `start_time` as the CCD, one trigger per model step, strict timing checks; without `dt` and with T = 1 it runs when its sensors are refreshed, as before), several sensors (`delta_comm_list`), applied command (`in_applied_command`, connected with `:-1`); sparse products chosen per matrix (`sparse=`); periodic systems in CUDA graphs. `output_uses_new_state` is taken from `SsrFilterData` by default (a different explicit value gives a warning) (#944, #949)
 - `BaseFilter`: new `n_inputs` (size of `delta_comm` and `gain_mod`), separate from `nfilter` (outputs); the inputs are read in `_read_inputs()` (#949)
 - `display_mcao_geom`: new `central_obstruction_ratio`, to draw the GS patches as annuli (#941)
@@ -65,6 +65,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### Other
 
+- Fixed `output_uses_new_state` of `SsrFilterData` not accepted in YAML files (keyword-only parameters are not seen by `Simul`); `target_device_idx` and `precision` are again the last parameters (#949)
 - Fixed the filters (`BaseFilter`) with a `gain_mod` input that has no value yet, e.g. connected with `:-1` before the first output of its source: the gains were set to NaN, now they stay at 1 (#947)
 - `ExtendedSource`: faster `FROM_PSF` sources ; `trigger()` keeps the initial source when no `psf` input is connected (#948)
 - Fixed `AtmoInfiniteEvolutionUpDown`: the screens moved at twice the wind speed when `extra_delta_time_up` < `extra_delta_time_down`, and the up/down time offset was lost after the first step otherwise. Both lists are now views of the same screen at their own times, with one persistent screen per list (#945)
