@@ -406,6 +406,12 @@ class SsrFilterData(BaseDataObj):
     def _expand_with_n_modes(self, A, B, C, D, n_modes):
         """Expand lists of matrices according to n_modes and build block-diagonal."""
         n_modes = np.atleast_1d(n_modes)
+        # One template per group of modes, as in IirFilterData: a shorter n_modes would
+        # silently drop templates, a longer one would fail with an IndexError
+        for name, M in zip('ABCD', (A, B, C, D)):
+            if len(M) != len(n_modes):
+                raise ValueError(f"n_modes has {len(n_modes)} groups, {name} has {len(M)} "
+                                 f"matrices: they must be the same number")
 
         # Build expanded lists
         A_list = []

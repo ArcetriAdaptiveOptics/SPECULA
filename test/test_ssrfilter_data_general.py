@@ -103,6 +103,32 @@ class TestSparseConstructors(unittest.TestCase):
         self.assertEqual(data.total_states, 2 * 1 + 3 * 2)
         self.assert_dense_equal(data, expected)
 
+    def test_n_modes_template_count_must_match(self):
+        """A, B, C, D need one template per group of modes (as IirFilterData)."""
+        def templates(nB=2):
+            A = [np.array([[0.5]]), np.array([[0.9]])]
+            B = [np.array([[1.0]]), np.array([[2.0]]), np.array([[3.0]])][:nB]
+            C = [np.array([[1.0]]), np.array([[1.5]])]
+            D = [np.array([[0.1]]), np.array([[0.2]])]
+            return A, B, C, D
+
+        # Shorter n_modes: the extra templates used to be silently ignored
+        with self.assertRaisesRegex(ValueError, "n_modes has"):
+            SsrFilterData(*templates(), n_modes=[2], target_device_idx=CPU)
+        # Longer n_modes: used to fail with an incidental IndexError
+        with self.assertRaisesRegex(ValueError, "n_modes has"):
+            SsrFilterData(*templates(), n_modes=[2, 3, 1], target_device_idx=CPU)
+        # Only one matrix with a different number of templates: the message names it
+        with self.assertRaisesRegex(ValueError, r"n_modes has 2 groups, B has 3"):
+            SsrFilterData(*templates(nB=3), n_modes=[2, 3], target_device_idx=CPU)
+
+        # Matching lengths are accepted
+        A, B, C, D = templates()
+        data = SsrFilterData(A, B, C, D, n_modes=[2, 3], target_device_idx=CPU)
+        self.assertEqual(data.nfilter, 5)
+        np.testing.assert_array_equal(
+            data.A, scipy.linalg.block_diag(*([A[0]] * 2 + [A[1]] * 3)))
+
 
 class TestReadOnlyAndAccess(unittest.TestCase):
 
