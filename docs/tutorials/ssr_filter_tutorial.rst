@@ -188,7 +188,8 @@ The gain modulation
 The optional input ``gain_mod`` multiplies the sensor inputs (one value per sensor input, or one
 value for all). It does not multiply the applied command, and it does not trigger the filter: a
 ``gain_mod`` refreshed at every time step, with a sensor at a lower rate, does not make the filter
-integrate the same measurement again (``TestBasicUseTriggering``).
+integrate the same measurement again (``TestBasicUseTriggering``). Before its source produces a
+first value (e.g. connected with ``:-1``), ``gain_mod`` is taken as 1.
 
 What is next
 ------------
