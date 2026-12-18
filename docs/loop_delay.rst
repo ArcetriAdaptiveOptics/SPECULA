@@ -6,6 +6,8 @@ same for single-rate simulations, where the sensor integration time equals the s
 (``main.time_step``), and for multi-rate simulations, where the sensor integrates over several time steps.
 It assumes a sensor that refreshes its output once per exposure, as the ``CCD`` or ``WindowedIntegration`` with
 ``update_time_on_dt: True``; for sensors that refresh their output at every time step, see the last section.
+The same rule holds for the *delay* of ``SsrFilter``, which must also be the latency assumed in the design of the
+controller (see :doc:`tutorials/ssr_filter_tutorial`).
 
 What the simulation already includes
 ------------------------------------
@@ -30,7 +32,8 @@ The rule
 2. The simulation already includes as many time steps as the integration time.
 3. The delay to add is the total delay minus the integration time. Add it:
 
-   - with the *delay* parameter of the filter, which is counted in sensor frames, or
+   - with the *delay* parameter of the filter, which is counted in sensor frames (in steps of ``dt`` for an
+     ``SsrFilter`` with ``dt`` or a periodic model), or
    - with a ``DelayLine`` after the filter, whose *delay_s* is in seconds, or
    - with both: an integer filter *delay* for the whole frames and a ``DelayLine`` for the rest.
 

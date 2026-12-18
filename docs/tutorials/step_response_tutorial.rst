@@ -51,7 +51,7 @@ Create a configuration file, for example ``params_control_lpf.yml``:
      sub:               True
      inputs:
          in_value1: 'disturbance.output'
-         in_value2: 'lowpass.out_comm:-1'  # previous-step feedback: one-frame loop lag
+         in_value2: 'lowpass.out_comm:-1'  # previous-step feedback: one time step (0.1 ms) of loop lag
 
    # ``:-1`` and ``delay`` are different: the former enforces the causal feedback delay,
    # while the latter is the controller/filter latency itself.
@@ -66,7 +66,7 @@ Create a configuration file, for example ``params_control_lpf.yml``:
 
    control:
      class:             'Integrator'
-     delay:             1  # controller latency [frames]; the loop also already has the 1-step feedback lag from lowpass.out_comm:-1
+     delay:             1  # controller latency in triggers: here one time step (0.1 ms), see the note below
      int_gain:          [0.3]
      inputs:
          delta_comm: 'sampHold.output'
@@ -96,7 +96,7 @@ Create a configuration file, for example ``params_control_lpf.yml``:
 
 **Block description:**
 - `disturbance`: generates the input signal (step or square wave)
-- `sampHold`: sample&hold to limit the control framerate
+- `sampHold`: integrates the error over 1 ms frames; it outputs the frame value at the end of each frame and zero at the other time steps
 - `control`: integrator (controller)
 - `lowpass`: low-pass filter modeling the actuator dynamics
 - `all_disp`: real-time plot of the main signals
@@ -130,6 +130,14 @@ You can modify the `cutoff_freq` and `amplif_fact` parameters in the low-pass fi
 
 **Note:**  
 In this simulation, data is **not saved to disk**, only plotted on screen.
+
+**Note on timing:**  
+``sampHold`` outputs at every time step (``update_time_on_dt`` is False by default), so the integrator
+runs at every time step: it integrates each frame once (zero in between), and its *delay* is counted in
+time steps, not in frames (a latency of one frame would be ``delay: 10``, see :doc:`../loop_delay`).
+The low-pass filter, which models the actuator, then also runs at every time step, as a process model
+must. With ``update_time_on_dt: True`` the integrator, and the actuator model after it, would run once
+per frame: see :doc:`filters_as_process_models`.
 
 Customizations and Experiments
 ------------------------------

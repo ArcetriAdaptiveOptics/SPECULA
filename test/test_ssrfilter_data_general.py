@@ -1522,6 +1522,98 @@ class TestAppliedCommand(unittest.TestCase):
         expected = [0.5, 1, 1, 1, 1, 1, 0.5, 0, -0.5, -1, -1, -1]
         np.testing.assert_allclose(applied.ravel(), expected, rtol=0, atol=1e-14)
 
+    # Filter delay d: delayed back-calculation anti-windup integrator
+    # (docs/tutorials/ssr_filter_tutorial.rst):
+    #     y[k] = y[k-1] + g s[k] + k_aw (c[k-1] - y[k-1-d]),   c[k-1] = clip(y[k-1-d]),
+    # with the states y[k-1], ..., y[k-1-d]. The command read at step k is the one applied by a DM
+    # fed by the (delayed) out_comm, i.e. clip(y[k-1-d]). Expected: no clipping -> plain integrator
+    # with delay d; d = 0, k_aw = 1 -> the model of anti_windup_data(); constant clipping -> fixed
+    # point L + g s / k_aw if the clipped dynamics, z^(d+1) - z^d + k_aw, is stable; otherwise no
+    # settling (a bounded limit cycle in the case tested).
+
+    @staticmethod
+    def delayed_anti_windup_data(g, k_aw, d):
+        n = d + 1
+        C = np.zeros((1, n))
+        C[0, 0] = 1.0
+        C[0, -1] -= k_aw
+        A = np.vstack([C, np.eye(n)[:-1]])
+        D = np.array([[g, k_aw]])
+        B = np.vstack([D, np.zeros((d, 2))])
+        return SsrFilterData.from_phases(A, B, C, D, output_uses_new_state=False, sensor_inputs=[1],
+                                         command_inputs=1, target_device_idx=CPU)
+
+    @staticmethod
+    def clipped_spectral_radius(k_aw, d):
+        """Roots of z^(d+1) - z^d + k_aw (command clipped: only the k_aw term acts on the state)."""
+        poly = np.zeros(d + 2)
+        poly[0], poly[1] = 1.0, -1.0
+        poly[-1] += k_aw
+        return np.max(np.abs(np.roots(poly)))
+
+    def test_no_clipping_equals_plain_delayed_integrator(self):
+        g = self.G
+        sensor = np.random.default_rng(11).normal(size=50)
+        for d in (1, 2):
+            for k_aw in (0.5, 0.3):
+                with self.subTest(d=d, k_aw=k_aw):
+                    out, _ = self.drive(self.make(self.delayed_anti_windup_data(g, k_aw, d), delay=d), sensor)
+                    ref, _ = self.drive(self.make(SsrFilterData.from_integrator([g], target_device_idx=CPU),
+                                                  delay=d), sensor, connect_applied=False)
+                    np.testing.assert_allclose(out, ref, rtol=0, atol=1e-12)
+                    # Meaningful: the output is not trivially zero
+                    self.assertGreater(np.max(np.abs(ref)), 0.1)
+
+    def test_zero_delay_unit_gain_equals_anti_windup_model(self):
+        sensor = np.array([1.0] * 6 + [-1.0] * 6)
+        clip = lambda y: np.clip(y, -1.0, 1.0)
+        out, applied = self.drive(self.make(self.delayed_anti_windup_data(self.G, 1.0, 0)), sensor, clip=clip)
+        ref_out, ref_applied = self.drive(self.make(self.anti_windup_data()), sensor, clip=clip)
+        np.testing.assert_allclose(out, ref_out, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(applied, ref_applied, rtol=0, atol=1e-12)
+        self.assertTrue(np.any(np.abs(ref_out) > 1.0))      # the clipping acts
+
+    def saturated_run(self, d, k_aw, n_steps=400, g=0.5, s=2.0, limit=1.0):
+        out, applied = self.drive(self.make(self.delayed_anti_windup_data(g, k_aw, d), delay=d),
+                                  np.full(n_steps, s), clip=lambda y: np.clip(y, -limit, limit))
+        # out_comm[k] = y[k-d]: the undelayed output is the delayed one shifted by d steps
+        return out[d:, 0], applied[:, 0]
+
+    def test_saturation_converges_to_fixed_point_when_stable(self):
+        g, s, limit = 0.5, 2.0, 1.0
+        for d, k_aw in ((1, 0.5), (2, 0.5)):
+            with self.subTest(d=d, k_aw=k_aw):
+                self.assertLess(self.clipped_spectral_radius(k_aw, d), 1.0)
+                y, applied = self.saturated_run(d, k_aw, g=g, s=s, limit=limit)
+                # The command really stays clipped at the end
+                np.testing.assert_array_equal(applied[-50:], limit)
+                self.assertAlmostEqual(y[-1], limit + g * s / k_aw, delta=1e-6)
+
+    def test_saturation_does_not_settle_above_stability_limit(self):
+        """
+        d = 2, k_aw = 0.7: the clipped loop has spectral radius > 1, so y does not settle at the
+        fixed point L + g s / k_aw (= 2.43). It does not diverge to infinity either: as y grows the
+        command leaves saturation (y goes below L, the correction term vanishes and the integrator
+        is pushed up again), giving a bounded limit cycle. Criteria: over the last 100 steps the
+        peak-to-peak of y is large (> 2 L) and the applied command is not stuck at L; y matches an
+        independent Python recursion of the same loop.
+        """
+        g, s, limit, d, k_aw = 0.5, 2.0, 1.0, 2, 0.7
+        self.assertGreater(self.clipped_spectral_radius(k_aw, d), 1.0)
+        y, applied = self.saturated_run(d, k_aw, g=g, s=s, limit=limit)
+        tail = y[-100:]
+        self.assertGreater(np.max(tail) - np.min(tail), 2 * limit)
+        self.assertTrue(np.any(applied[-100:] < limit))
+        self.assertTrue(np.all(np.isfinite(y)))
+        # Reference recursion y[k] = y[k-1] + g s + k_aw (clip(y[k-1-d]) - y[k-1-d])
+        hist = [0.0] * (d + 1)
+        ref = []
+        for _ in range(len(y)):
+            delayed = hist[-1 - d]
+            hist.append(hist[-1] + g * s + k_aw * (np.clip(delayed, -limit, limit) - delayed))
+            ref.append(hist[-1])
+        np.testing.assert_allclose(y, ref, rtol=0, atol=1e-9)
+
 
 class TestBasicUseTriggering(unittest.TestCase):
     """
