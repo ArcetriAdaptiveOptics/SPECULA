@@ -32,7 +32,8 @@ The rule
 2. The simulation already includes as many time steps as the integration time.
 3. The delay to add is the total delay minus the integration time. Add it:
 
-   - with the *delay* parameter of the filter, which is counted in sensor frames, or
+   - with the *delay* parameter of the filter, which is counted in sensor frames (in steps of ``dt`` for an
+     ``SsrFilter`` with ``dt`` or a periodic model), or
    - with a ``DelayLine`` after the filter, whose *delay_s* is in seconds, or
    - with both: an integer filter *delay* for the whole frames and a ``DelayLine`` for the rest.
 

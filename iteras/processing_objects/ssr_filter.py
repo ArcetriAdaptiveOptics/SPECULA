@@ -103,8 +103,10 @@ class SsrFilter(BaseFilter):
     The sensor inputs come from delta_comm (one sensor) or delta_comm_list (one
     value per sensor); the applied command, for models with command_inputs > 0,
     from in_applied_command, connected with ":-1" (the command applied at the
-    previous loop step). DM.out_clipped_command is in actuator space when the DM
-    has an m2c matrix: a modal model needs it projected on its modes.
+    previous loop step: with a filter delay d, the output of d + 1 model steps before,
+    which the model must take into account). DM.out_clipped_command is in
+    actuator space when the DM has an m2c matrix: a modal model needs it
+    projected on its modes.
 
     Basic use (T = 1, no ``dt``): the filter runs when its sensor inputs are
     refreshed, like the other filters; with several sensors, all of them must be
@@ -118,8 +120,12 @@ class SsrFilter(BaseFilter):
     ssr_filter_data : SsrFilterData
         State-space model (A, B, C, D)
     delay : float [1], optional
-        Output delay in frames (default: 0): the latency of the system, the one
-        assumed in the design of the controller (see SsrFilterData, timing contract)
+        Output delay in model steps (default: 0): sensor frames in the basic use,
+        steps of ``dt`` with ``dt`` or a periodic model. It is the latency of the
+        system, the one assumed in the design of the controller (see SsrFilterData,
+        timing contract). The latency goes here or in a DelayLine after the filter,
+        never on the sensor inputs (docs/loop_delay.rst and the SsrFilter periodic
+        tutorial, "Delays: after the filter, never on the sensor inputs").
     output_uses_new_state : bool, optional
         If True, output equation uses updated state: y[k] = C*x[k+1] + D*u[k]
         If False, output equation uses current state: y[k] = C*x[k] + D*u[k]
@@ -136,10 +142,9 @@ class SsrFilter(BaseFilter):
         model is periodic (T > 1), otherwise not used (basic use).
     start_time : float [s], optional
         Start of the first model step (same meaning as the CCD ``start_time``),
-        default 0. The filter does not run before. With several sensors, the
-        sensor_schedule is checked from the first step: if a sensor branch is
-        delayed (":-1" connection, DelayLine), its first frames arrive later,
-        and start_time must be after the first frame of the slowest branch.
+        default 0. Set it to the ``start_time`` of the sensors. The filter does
+        not run before. Do not delay the sensor inputs (":-1", DelayLine) to model a
+        latency: add it after the filter (*delay*, or a DelayLine before the DM).
     sparse : bool, optional
         Products with the matrices stored sparse (True) or dense (False). Default
         (None): chosen for each matrix, sparse if no row has more than 1/8 of its
@@ -286,8 +291,8 @@ class SsrFilter(BaseFilter):
                     f'{self.name}: sensor input refreshed at t={self.t_to_seconds(t)} s, which is '
                     f'not the end of a model step (dt={self.t_to_seconds(dt)} s, start_time='
                     f'{self.t_to_seconds(start)} s: steps end at start_time + k*dt - time_step). '
-                    f'Check dt and start_time against the sensor; a ":-1" connection or a '
-                    f'DelayLine upstream delays the frames, and start_time must be shifted too.')
+                    f'Check dt and start_time against those of the sensor. Do not delay the '
+                    f'sensor inputs (DelayLine): add the loop latency after the filter.')
             return False
         k = (t + loop_dt - start) // dt - 1
         phase = k % self.ssr_filter_data.n_phases
@@ -297,7 +302,8 @@ class SsrFilter(BaseFilter):
                 f'{self.name}: at t={self.t_to_seconds(t)} s (model step {k}, phase {phase}) '
                 f'the sensors refreshed are {refreshed.tolist()}, the sensor_schedule of the '
                 f'model expects {expected.tolist()}. Check the sensor rates and start times '
-                f'against the model, dt and start_time.')
+                f'against the model, dt and start_time. Do not delay the sensor inputs '
+                f'(":-1", DelayLine): add the loop latency after the filter.')
         self._phase = phase
         self._refreshed = refreshed
         return True

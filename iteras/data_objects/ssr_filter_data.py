@@ -63,7 +63,8 @@ class SsrFilterData(BaseDataObj):
       the model step is the sensor frame, ``SsrFilter`` runs when all its
       sensors are refreshed.
     - Delays. With an integrating WFS and an integer ``SsrFilter`` delay d
-      (counted in model steps, i.e. sensor frames), the command-to-measurement
+      (counted in model steps: sensor frames in the basic use, steps of ``dt``
+      with ``dt`` or a periodic model), the command-to-measurement
       model of the loop is z^-(d+1) steps: one step of WFS integration, the
       DM updated at the start of an exposure. d is the latency of the system:
       it must be the one assumed in the design of the controller. States of
@@ -72,9 +73,11 @@ class SsrFilterData(BaseDataObj):
       seen by the WFS; the science path also sees the difference between them
       (intra-frame ripple), which this model does not include.
     - Applied command. Connected with ``:-1``, it is at step k the command
-      applied at step k-1. ``DM.out_clipped_command`` is in actuator space when
-      the DM has an ``m2c`` matrix: a modal controller needs it projected on
-      its modes (``SoftLimiter.out_comm`` is already modal).
+      applied at step k-1: with a delay d, the output of step k-1-d, which
+      the model must take into account. ``DM.out_clipped_command`` is in
+      actuator space when the DM has an ``m2c`` matrix: a modal controller
+      needs it projected on its modes (``SoftLimiter.out_comm`` is already
+      modal).
 
     **Construction:**
 

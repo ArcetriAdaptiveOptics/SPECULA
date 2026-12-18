@@ -105,7 +105,7 @@ The generators are refreshed at every time step, also when their value does not 
 
 With a step input, the outputs of the two filters are equal to ``scipy.signal.dstep`` of the
 discrete model: to :math:`10^{-15}` with the coefficients computed in full precision, to a relative
-:math:`10^{-10}` with the 10 digits written above. The overshoot is 1.53, as
+:math:`10^{-10}` with the 10 digits written above. The peak is 1.53 (an overshoot of 53%), as
 expected for :math:`\zeta = 0.2` (:math:`1 + e^{-\zeta\pi/\sqrt{1-\zeta^2}}`).
 
 Other differences from a controller:
