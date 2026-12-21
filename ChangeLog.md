@@ -7,13 +7,31 @@ Entries are short; the PR linked to each one has the details.
 
 ### New processing and data objects
 
+- ...
+
+### Interface changes
+
+- ...
+
+### Other
+
+- ...
+
+### Upgrade notes
+
+- ...
+
+## [1.2.0] - 2026-12-21
+
+### New processing and data objects
+
 - `GerchbergSaxton`: Gerchberg-Saxton phase retrieval, with the same inputs and outputs as `Lift` (#846)
 - `NonlinearModalrec` and `NonlinearResponseCalibrator`: modal reconstructor with a per-mode saturation correction from calibrated response curves (#862)
 - `Conv2dNetTrainer` and `Conv2dNetTester`: training and scoring of a CNN on 2D maps buffered during the simulation, with the new `Slopes2D`; needs torch (`pip install specula[nn]`) (#863)
 - `DistributedExtSourcePyramid`: extended source points split over several GPUs (#874)
 - `PeriodicRandomGenerator`: random value redrawn every `update_interval` seconds (#852)
 - `DelayLine`: time delay in seconds (`delay_s`), independent of the input rate; a delay inside a step gives the mean over that step (#931)
-- `SpotSupervisor` and `ShSlopecMovable`: spot reacquisition for a fixed-window WCoG tip/tilt sensor on a large field (one SNR map per look; hold with zero slopes and frozen controller; window moves, confirmation and feedforward); `IirFilter`: optional input `in_freeze` (#927)
+- `SpotSupervisor` and `ShSlopecMovable`: spot reacquisition for a fixed-window WCoG tip/tilt sensor on a large field (one SNR map per look; hold with zero slopes and frozen controller; window moves, confirmation and feedforward); `IirFilter`: optional input `in_freeze` (#927); `ShSlopec`: new `weights_center`, centre of the WCoG Gaussian (#937)
 
 ### Interface changes
 
@@ -22,8 +40,8 @@ Entries are short; the PR linked to each one has the details.
 - `BaseFilter`: new `n_inputs` (size of `delta_comm` and `gain_mod`), separate from `nfilter` (outputs); the inputs are read in `_read_inputs()` (#949)
 - `display_mcao_geom`: new `central_obstruction_ratio`, to draw the GS patches as annuli (#941)
 - Filters with a fractional `delay` raise an error if their input is not refreshed at every time step (they would mix two sensor frames): use an integer `delay` and `DelayLine`; `control_ref` of `params_morfeo_full.yml` now has `delay: 0` (#932)
-- Requires SynIM 2.1.0 (was 1.3.0): SynIM interaction matrices of rotated or magnified components now use the same pixel-centre convention as `Interp2D` (#877) (#926)
-- The simulation framework (base classes, `Simul`, generic data and processing objects, math and control objects) is now the `iteras` package; `specula.*` imports, class names and parameter files are unchanged (#828, #843, #847)
+- Requires SynIM 2.2.0 (was 1.3.0): SynIM interaction matrices of rotated or magnified components now use the same pixel-centre convention as `Interp2D` (#877) (#926)
+- The simulation framework (base classes, `Simul`, generic data and processing objects, math and control objects) is now the `iteras` package; `specula.*` imports, class names and parameter files are unchanged; new commands `iteras`, `iteras_frontend_start` and `iteras_frontend_stop` (#828, #843, #847)
 - New Allocator (placement of the objects on nodes, processes and GPUs) and Accelerator (CUDA graphs of the simulation loop) (#851)
 - `DataStore`/`DataSource`: new `npz` and `hdf5` data formats (#843)
 - Accelerator: new `on_error` option; by default an object whose capture fails runs as Python code, with a warning (#917)
@@ -68,11 +86,11 @@ Entries are short; the PR linked to each one has the details.
 - Documentation: two `SsrFilter` tutorials, basic state-space control (run by the sensor, latency, applied command, several sensors) and periodic / multi-rate models (`dt`, `start_time`, `sensor_schedule`, stability from the monodromy); new page on `IirFilter` and `SsrFilter` as process models (discretization at the time step, generators as inputs, held command in multi-rate loops); step response tutorial: delay and `:-1` counted in time steps, not frames (#950)
 - Fixed `output_uses_new_state` of `SsrFilterData` not accepted in YAML files (keyword-only parameters are not seen by `Simul`); `target_device_idx` and `precision` are again the last parameters (#949)
 - Fixed the filters (`BaseFilter`) with a `gain_mod` input that has no value yet, e.g. connected with `:-1` before the first output of its source: the gains were set to NaN, now they stay at 1 (#947)
-- `ExtendedSource`: faster `FROM_PSF` sources ; `trigger()` keeps the initial source when no `psf` input is connected (#948)
+- `ExtendedSource`: faster `FROM_PSF` sources; `trigger()` keeps the initial source when no `psf` input is connected (#948)
 - Fixed `AtmoInfiniteEvolutionUpDown`: the screens moved at twice the wind speed when `extra_delta_time_up` < `extra_delta_time_down`, and the up/down time offset was lost after the first step otherwise. Both lists are now views of the same screen at their own times, with one persistent screen per list (#945)
 - Documentation: installation page review: any conda distribution (Anaconda, Miniconda or Miniforge), pip extras and MPI, pycairo pin of orthogram, no `conda update --all` (#942)
 - Documentation: new page "Loop delay": how to set the delay of a loop, also in multi-rate (delay to add = total delay − sensor integration time); filter `delay` counted in filter triggers, `:-1` one time step; with tests of the delay units and of the stability limits (#930, #938)
-- Fixed `params.yml` saved by `DataStore` with `input_list`, which could not be rerun (#933)
+- Fixed `params.yml` saved by `DataStore` with `input_list`, which could not be rerun (#934)
 - Fixed out of memory in the upload of FITS files to the GPU when the free memory is cached by the default cupy pool (#936)
 - Fixed `make_modal_base_from_ifs_fft` on GPU with badly conditioned influence functions in single precision: the pseudo-inverse now cuts the small singular values as on CPU (scipy default), the commands of the modes were amplified by orders of magnitude on GPU only (#939)
 - SPRINT: coherent demodulation of the probe signal, linear in the slopes (#929)
@@ -123,6 +141,7 @@ Entries are short; the PR linked to each one has the details.
 - Removed unused code (#857, #870)
 - Docs: science camera tutorial and static aberrations (#845)
 - Fixed the angular spectrum propagation of `AtmoPropagation`: transfer function sampled at the DFT frequencies (the half-bin offset shifted the field sideways) and no one-pixel shift for odd grid sizes (#935)
+- `config/` cleanup (#922)
 
 ### Upgrade notes
 
@@ -143,10 +162,6 @@ Entries are short; the PR linked to each one has the details.
 - `AtmoInfiniteEvolution` layers change for winds not along an axis (#854)
 - `DataBuffer` drops the steps in which not all inputs were updated: `align: false` keeps them (#852)
 - Custom processing objects: create every declared input in the constructor, not in `setup()` (#916); override `can_accelerate()` instead of calling `build_stream()` (#897)
-
-### Other
-
-- `config/` cleanup (#922).
 
 ## [1.1.0] - 2026-10-20
 
