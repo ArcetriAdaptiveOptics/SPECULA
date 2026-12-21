@@ -17,6 +17,10 @@ Entries are short; the PR linked to each one has the details.
 
 - ...
 
+### Upgrade notes
+
+- ...
+
 ## [1.2.0] - 2026-12-21
 
 ### New processing and data objects
