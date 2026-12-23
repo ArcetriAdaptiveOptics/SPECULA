@@ -15,6 +15,7 @@ Entries are short; the PR linked to each one has the details.
 
 ### Other
 
+- Fixed `MultiImCalibrator`, which could not run in a simulation: `out_intmat_list` was declared as an `Intmat` instead of a list
 - Fixed the MMSE reconstructor of `RecCalibrator` and `ImShSynimGenerator` (`Intmat.generate_rec_mmse()`): the turbulence prior was in rad^2 instead of nm^2 (about 6300 times too small, so the reconstructor was far too regularized), and its FFT grid now covers at least 1.25 L0 (oversampling between 2 and 8; it was always 2, and tip-tilt was 15% low on 8 m with L0 = 25 m)
 - `compute_mmse_reconstructor()`: a diagonal noise covariance is kept as a vector (much less memory and time on an ELT, same result), `c_noise` may be 1D, small off-diagonal covariances (noise or turbulence) are no longer neglected, and a missing noise no longer fails (identity)
 

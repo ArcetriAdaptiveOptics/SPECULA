@@ -356,7 +356,8 @@ class TestMultiImCalibrator(unittest.TestCase):
         calibrator.inputs['in_slopes_list'].set([slopes1, slopes2])
         calibrator.inputs['in_commands_list'].set([cmd1, cmd2])
 
-        # Should not raise
+        # Should not raise (sanity_check() is called by the simulation loop before setup())
+        calibrator.sanity_check()
         calibrator.setup()
 
     @cpu_and_gpu
