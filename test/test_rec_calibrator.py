@@ -504,7 +504,7 @@ class TestRecCalibratorMMSE(unittest.TestCase):
     @cpu_and_gpu
     def test_mmse_vs_pseudoinverse_zernike(self, target_device_idx, xp):
         """Test that MMSE and pseudoinverse give different results with Zernike modes"""
-        noise_cov = 0.1
+        noise_cov = 600.0  # comparable to the turbulence prior (nm^2), so that it matters
 
         intmat = Intmat(self.test_intmat_data, target_device_idx=target_device_idx)
 
@@ -549,7 +549,7 @@ class TestRecCalibratorMMSE(unittest.TestCase):
     @cpu_and_gpu
     def test_mmse_zernike_different_seeing_conditions(self, target_device_idx, xp):
         """Test that different seeing conditions produce different MMSE reconstructors"""
-        noise_cov = 0.1
+        noise_cov = 600.0  # comparable to the turbulence prior (nm^2), so that it matters
 
         intmat = Intmat(self.test_intmat_data, target_device_idx=target_device_idx)
 
@@ -698,7 +698,7 @@ class TestRecCalibratorMMSESelection(unittest.TestCase):
     n_m2c = 5
     r0 = 0.15
     L0 = 25.0
-    noise = 100.0  # large enough for the turbulence prior to matter in the MMSE solution
+    noise = 6e5  # large enough for the turbulence prior (nm^2) to matter in the MMSE solution
 
     def setUp(self):
         self.test_dir = tempfile.mkdtemp()

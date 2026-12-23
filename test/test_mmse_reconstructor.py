@@ -7,6 +7,14 @@ from specula import cpuArray, np
 from specula.lib.mmse_reconstructor import compute_mmse_reconstructor
 from test.specula_testlib import cpu_and_gpu
 
+
+def textbook_mmse(A, c_atm, c_noise):
+    """W = (A' Cz^-1 A + Cx^-1)^-1 A' Cz^-1, full matrices, numpy double precision"""
+    A, c_atm, c_noise = (np.asarray(cpuArray(m), dtype=np.float64) for m in (A, c_atm, c_noise))
+    At_Czinv = A.T @ np.linalg.inv(c_noise)
+    return np.linalg.solve(At_Czinv @ A + np.linalg.inv(c_atm), At_Czinv)
+
+
 class TestMMSEReconstructor(unittest.TestCase):
 
     def setUp(self):
@@ -233,3 +241,102 @@ class TestMMSEReconstructor(unittest.TestCase):
             )
 
         self.assertIn("Inverting", ''.join(cm.output))
+
+    def assert_matches(self, W, W_ref):
+        """Compare with a tolerance relative to the largest element of the reference"""
+        np.testing.assert_allclose(cpuArray(W), W_ref, rtol=0,
+                                   atol=1e-5 * np.abs(W_ref).max())
+
+    @cpu_and_gpu
+    def test_mmse_different_variance_per_slope(self, target_device_idx, xp):
+        """c_noise as vector or diagonal matrix, variances spanning a factor 100"""
+        A = xp.asarray(self.interaction_matrix)
+        c_atm = xp.asarray(self.c_atm)
+        variances = xp.array([0.01, 0.1, 1.0, 0.03], dtype=xp.float32)
+        W_ref = textbook_mmse(A, c_atm, xp.diag(variances))
+
+        for c_noise in (variances, xp.diag(variances)):
+            W = compute_mmse_reconstructor(A, c_atm, xp, xp.float32, c_noise=c_noise)
+            self.assert_matches(W, W_ref)
+
+    @cpu_and_gpu
+    def test_mmse_noise_variance_per_wfs_values(self, target_device_idx, xp):
+        """The first half of the slopes gets the first variance, the second half the second"""
+        A = xp.asarray(self.interaction_matrix)
+        c_atm = xp.asarray(self.c_atm)
+
+        W = compute_mmse_reconstructor(A, c_atm, xp, xp.float32,
+                                       noise_variance=[0.01, 1.0])
+
+        self.assert_matches(W, textbook_mmse(A, c_atm, np.diag([0.01, 0.01, 1.0, 1.0])))
+
+    @cpu_and_gpu
+    def test_mmse_small_noise_correlations(self, target_device_idx, xp):
+        """Correlations of a Cz with all entries below 1e-10 must not be neglected"""
+        A = 1e-6 * xp.asarray(self.interaction_matrix)
+        c_atm = xp.diag(xp.array([1.0, 10.0, 100.0], dtype=xp.float32))
+        # Two pairs of slopes, correlation 0.8 within each pair
+        block = np.array([[1.0, 0.8], [0.8, 1.0]])
+        c_noise = 1e-11 * np.kron(np.eye(2), block)
+        W_ref = textbook_mmse(A, c_atm, c_noise)
+        W_diag = textbook_mmse(A, c_atm, np.diag(np.diag(c_noise)))
+
+        W = compute_mmse_reconstructor(A, c_atm, xp, xp.float32,
+                                       c_noise=xp.asarray(c_noise, dtype=xp.float32))
+
+        self.assert_matches(W, W_ref)
+        self.assertGreater(np.abs(cpuArray(W) - W_diag).max(), 0.1 * np.abs(W_ref).max())
+
+    @cpu_and_gpu
+    def test_mmse_small_prior_correlations(self, target_device_idx, xp):
+        """Correlations of a Cx with all entries below 1e-10 (e.g. in m^2) must not be neglected"""
+        A = xp.asarray(self.interaction_matrix)
+        c_atm = 1e-12 * np.array([[1.0, 0.8, 0.0], [0.8, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        c_noise = 1e-12 * np.eye(self.n_slopes)
+        W_ref = textbook_mmse(A, c_atm, c_noise)
+        W_diag = textbook_mmse(A, np.diag(np.diag(c_atm)), c_noise)
+
+        W = compute_mmse_reconstructor(A, xp.asarray(c_atm, dtype=xp.float32), xp, xp.float32,
+                                       noise_variance=[1e-12])
+
+        self.assert_matches(W, W_ref)
+        self.assertGreater(np.abs(cpuArray(W) - W_diag).max(), 0.1 * np.abs(W_ref).max())
+
+    @cpu_and_gpu
+    def test_mmse_no_noise_is_identity(self, target_device_idx, xp):
+        """Without any noise input Cz is the (n_slopes, n_slopes) identity"""
+        A = xp.asarray(self.interaction_matrix)
+        c_atm = xp.asarray(self.c_atm)
+
+        W = compute_mmse_reconstructor(A, c_atm, xp, xp.float32)
+
+        self.assert_matches(W, textbook_mmse(A, c_atm, np.eye(self.n_slopes)))
+
+    @cpu_and_gpu
+    def test_mmse_inverted_vector_and_variances(self, target_device_idx, xp):
+        """c_inverse=True: c_noise holds weights, noise_variance still holds variances"""
+        A = xp.asarray(self.interaction_matrix)
+        c_atm_diag = xp.array([1.0, 2.0, 0.5], dtype=xp.float32)
+        c_atm_inv = xp.diag(1.0 / c_atm_diag)
+        variances = xp.array([0.01, 0.01, 1.0, 1.0], dtype=xp.float32)
+        W_ref = textbook_mmse(A, xp.diag(c_atm_diag), xp.diag(variances))
+
+        for noise in ({'c_noise': 1.0 / variances}, {'noise_variance': [0.01, 1.0]}):
+            W = compute_mmse_reconstructor(A, c_atm_inv, xp, xp.float32,
+                                           c_inverse=True, **noise)
+            self.assert_matches(W, W_ref)
+
+    @cpu_and_gpu
+    def test_mmse_invalid_noise_size(self, target_device_idx, xp):
+        """Noise inputs not compatible with the number of slopes raise ValueError"""
+        A = xp.asarray(self.interaction_matrix)
+        c_atm = xp.asarray(self.c_atm)
+
+        # 4 slopes cannot be split among 3 WFSs
+        with self.assertRaises(ValueError):
+            compute_mmse_reconstructor(A, c_atm, xp, xp.float32,
+                                       noise_variance=[0.1, 0.1, 0.1])
+        # One variance is missing
+        with self.assertRaises(ValueError):
+            compute_mmse_reconstructor(A, c_atm, xp, xp.float32,
+                                       c_noise=xp.ones(self.n_slopes - 1, dtype=xp.float32))

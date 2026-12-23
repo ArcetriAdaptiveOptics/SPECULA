@@ -203,15 +203,29 @@ class Intmat(Matrix):
 
     def generate_rec_mmse(self, r0: float, L0: float, diameter: float, modal_base: IFunc,
                           c_noise: float | np.ndarray | list, nmodes: int = None) -> Recmat:
+        """
+        MMSE reconstructor R = (H^T Cn^-1 H + Cphi^-1)^-1 H^T Cn^-1.
+
+        H is the interaction matrix (slopes per nm of each mode), Cphi the
+        turbulence covariance of the modes of *modal_base* in nm^2 (r0 at
+        500 nm), Cn the noise covariance *c_noise*, in the units of the
+        slopes squared: a scalar, one variance per slope (list or 1D array),
+        or the full matrix.
+        """
         if nmodes is not None:
             intmat = self.modes[:nmodes]
         else:
             intmat = self.intmat
-        # atmosphere covariance matrix
+        # Turbulence covariance: compute_ifs_covmat() gives rad^2 at 500 nm,
+        # the modes are in nm. The FFT grid must cover at least 1.25 L0, or it
+        # misses low frequencies (tip-tilt variance -15% with a grid of 0.64 L0,
+        # below 2% error from 1.25 L0). At most 8, to limit the memory (L0 may
+        # be infinite): the memory grows as oversampling**2.
+        oversampling = int(np.clip(np.ceil(1.25 * L0 / diameter), 2, 8))
         c_atm = compute_ifs_covmat(
             modal_base.mask_inf_func, diameter, modal_base.influence_function, r0, L0,
-            oversampling=2, xp=self.xp, dtype=self.dtype
-        )
+            oversampling=oversampling, xp=self.xp, dtype=self.dtype
+        ) * (500 / (2 * np.pi)) ** 2
         if c_atm.shape[0] > intmat.shape[1]:
             c_atm = c_atm[:intmat.shape[1], :intmat.shape[1]]
         # noise covariance matrix
@@ -228,17 +242,9 @@ class Intmat(Matrix):
                 raise ValueError(f'c_noise length {len(c_noise)} is not compatible with '
                                  f'intmat shape {intmat.shape}')
             else:
+                # One variance per slope: passed as a vector, not as a diagonal matrix
                 noise_variance = None
-                diag_elements = []
-                for elem in c_noise:
-                    if hasattr(elem, '__len__') and not isinstance(elem, str):
-                        # array/list
-                        diag_elements.extend(elem)
-                    else:
-                        # scalar
-                        diag_elements.append(float(elem))
-                # Create diagonal noise covariance matrix
-                c_noise_mat = self.xp.diag(self.to_xp(diag_elements))
+                c_noise_mat = self.to_xp([float(elem) for elem in c_noise], dtype=self.dtype)
         elif c_noise.shape[0] == 1:
             if c_noise.ndim == 1:
                 noise_variance = [float(c_noise[0])]
