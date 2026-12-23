@@ -1,0 +1,47 @@
+# PYR_39m calibration, step 2: push-pull interaction matrix (no turbulence, no noise)
+# and its pseudo-inverse. Outputs: im/PYR_39m, rec/PYR_39m. From the benchmark folder:
+#   specula params_PYR_39m.yml calib_PYR_39m_rec.yml --overrides "{main.root_dir: ROOT_DIR}"
+
+remove: ['seeing', 'wind_speed', 'wind_direction', 'atmo', 'rec', 'gain_ramp', 'control', 'psf']
+
+main_override:
+  total_time:        16.000                 # 4000 modes * 2 (push, pull) * 0.002 s
+
+pushpull:
+  class:             'PushPullGenerator'
+  nmodes:            4000
+  amp:               25.0                   # [nm] divided by sqrt(radial order), to stay in the linear range
+  constant_amp:      false
+  outputs: ['output']
+
+dm_override:
+  sign:              1
+  inputs:
+    in_command: 'pushpull.output'
+
+prop_override:
+  inputs:
+    common_layer_list: ['pupilstop', 'dm.out_layer']
+
+detector_override:
+  photon_noise:      false
+  readout_noise:     false
+
+im_calibrator:
+  class:             'ImCalibrator'
+  nmodes:            4000
+  im_tag:            'PYR_39m'
+  compute_single_im: false
+  overwrite:         true
+  inputs:
+    in_slopes:   'slopec.out_slopes'
+    in_commands: 'pushpull.output'
+  outputs: ['out_intmat']
+
+rec_calibrator:
+  class:             'RecCalibrator'
+  nmodes:            4000
+  rec_tag:           'PYR_39m'
+  overwrite:         true
+  inputs:
+    in_intmat: 'im_calibrator.out_intmat'

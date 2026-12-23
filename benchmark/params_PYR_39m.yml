@@ -1,0 +1,155 @@
+# Benchmark case PYR_39m: SCAO on 39 m (6 petals) with a 100x100 modulated pyramid,
+# 4000 modes at 500 Hz.
+# Calibration, in this order: make_dm.py (39m), calib_PYR_39m_pupils.yml, calib_PYR_39m_rec.yml.
+# root_dir is the ROOT_DIR of make_dm.py: set it with --overrides (see calib_PYR_39m_pupils.yml).
+
+main:
+  class:             'SimulParams'
+  root_dir:          './calib_benchmark'
+  pixel_pupil:       400                    # 4 px per detector pixel
+  pixel_pitch:       0.0975                 # [m]
+  total_time:        1.000                  # [s]
+  time_step:         0.002                  # [s]
+  zenithAngleInDeg:  30.0
+  display_server:    false
+
+seeing:
+  class:             'WaveGenerator'
+  constant:          0.65                   # ["] at zenith, 500 nm
+  outputs: ['output']
+
+wind_speed:
+  class:             'WaveGenerator'
+  constant:          [8.0, 8.0, 8.0]        # [m/s]
+  outputs: ['output']
+
+wind_direction:
+  class:             'WaveGenerator'
+  constant:          [-20.0, -175.0, 30.0]  # [deg]
+  outputs: ['output']
+
+source_ngs:
+  class:             'Source'
+  polar_coordinates: [0.0, 0.0]             # [arcsec, deg]
+  magnitude:         8
+  wavelengthInNm:    800
+
+pupilstop:
+  class:             'Pupilstop'
+  tag:               '39m'                  # from make_dm.py
+
+atmo:
+  class:             'AtmoEvolution'
+  simul_params_ref:  'main'
+  L0:                25                     # [m]
+  heights:           [528.0, 9015.0, 16824.0]    # [m]
+  Cn2:               [0.7954, 0.154, 0.0506]
+  fov:               0.0
+  seed:              1
+  inputs:
+    seeing: 'seeing.output'
+    wind_speed: 'wind_speed.output'
+    wind_direction: 'wind_direction.output'
+  outputs: ['layer_list']
+
+prop:
+  class:             'AtmoPropagation'
+  simul_params_ref:  'main'
+  source_dict_ref:   ['source_ngs']
+  inputs:
+    atmo_layer_list:   ['atmo.layer_list']
+    common_layer_list: ['pupilstop', 'dm.out_layer:-1']
+  outputs: ['out_source_ngs_ef']
+
+pyramid:
+  class:             'ModulatedPyramid'
+  simul_params_ref:  'main'
+  pup_diam:          100.                   # [px] pupil diameter on the detector
+  pup_dist:          120.                   # [px] distance between the pupil centres
+  output_resolution: 240                    # [px]
+  fov:               2.1                    # [arcsec]
+  fov_errinf:        0.1                    # accepted relative error on fov
+  fov_errsup:        9.0
+  fft_res:           4.0                    # focal plane sampling
+  mod_amp:           3.0                    # [lambda/D] modulation radius
+  wavelengthInNm:    800
+  inputs:
+    in_ef: 'prop.out_source_ngs_ef'
+  outputs: ['out_i']
+
+detector:
+  class:             'CCD'
+  simul_params_ref:  'main'
+  size:              [240, 240]
+  dt:                0.002                  # [s]
+  bandw:             400                    # [nm]
+  photon_noise:      true
+  readout_noise:     true
+  readout_level:     0.5                    # [e-/px/frame]
+  quantum_eff:       0.3                    # including the transmission
+  inputs:
+    in_i: 'pyramid.out_i'
+  outputs: ['out_pixels']
+
+slopec:
+  class:             'PyrSlopec'
+  pupdata_object:    'PYR_39m'              # from calib_PYR_39m_pupils.yml
+  inputs:
+    in_pixels: 'detector.out_pixels'
+  outputs: ['out_slopes']
+
+rec:
+  class:             'Modalrec'
+  recmat_object:     'PYR_39m'              # from calib_PYR_39m_rec.yml
+  inputs:
+    in_slopes: 'slopec.out_slopes'
+  outputs: ['out_modes']
+
+# Bootstrap: the pyramid starts saturated by the full turbulence, so the loop is closed
+# on the low orders with a high gain, then the other modes are added in groups.
+gain_ramp:
+  class:             'ScheduleGenerator'
+  modes_per_group:   [2, 1078, 350, 399, 448, 497, 546, 680]
+  scheduled_times:   [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35]   # [s]
+  scheduled_values:                         # factors of control.int_gain, one row per interval
+    - [3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    - [3.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    - [2.5, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    - [2.5, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    - [2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+    - [1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0]
+    - [1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    - [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+  outputs: ['output']
+
+control:
+  class:             'Integrator'
+  delay:             2                      # [steps], in addition to the 1-step lag of dm.out_layer:-1
+  int_gain:          [0.5, 0.5,  0.5,  0.5,  0.5,  0.5]
+  ff:                [1.0, 1.0,  0.99, 0.98, 0.95, 0.9]     # forgetting factors (leak on high orders)
+  n_modes:           [2,   98,   900,  1000, 1000, 1000]
+  inputs:
+    delta_comm: 'rec.out_modes'
+    gain_mod:   'gain_ramp.output'
+  outputs: ['out_comm']
+
+dm:
+  class:             'DM'
+  simul_params_ref:  'main'
+  ifunc_object:      '39m_zonal'            # from make_dm.py
+  m2c_object:        '39m_kl'
+  nmodes:            4000
+  height:            0                      # [m]
+  inputs:
+    in_command: 'control.out_comm'
+  outputs: ['out_layer']
+
+psf:
+  class:             'PSF'
+  simul_params_ref:  'main'
+  wavelengthInNm:    2200
+  nd:                3
+  start_time:        0.6                    # [s] after the bootstrap
+  inputs:
+    in_ef: 'prop.out_source_ngs_ef'
+  outputs: ['out_psf', 'out_sr']
