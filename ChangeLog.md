@@ -15,11 +15,14 @@ Entries are short; the PR linked to each one has the details.
 
 ### Other
 
-- ...
+- Fixed `MultiImCalibrator`, which could not run in a simulation: `out_intmat_list` was declared as an `Intmat` instead of a list (#952)
+- Fixed the MMSE reconstructor of `RecCalibrator` and `ImShSynimGenerator` (`Intmat.generate_rec_mmse()`): the turbulence prior was in rad^2 instead of nm^2 (about 6300 times too small, so the reconstructor was far too regularized), and its FFT grid now covers at least 1.25 L0 (oversampling between 2 and 8; it was always 2, and tip-tilt was 15% low on 8 m with L0 = 25 m) (#952)
+- `compute_mmse_reconstructor()`: a diagonal noise covariance is kept as a vector (much less memory and time on an ELT, same result), `c_noise` may be 1D, small off-diagonal covariances (noise or turbulence) are no longer neglected, and a missing noise no longer fails (identity) (#952)
+- New `benchmark` folder: speed, GPU memory and closed loop check of four systems (SH and pyramid on 8 m, pyramid and 6 LGS GLAO on 39 m), with all the calibration computed from scratch (see `benchmark/README.md`) (#952)
 
 ### Upgrade notes
 
-- ...
+- MMSE reconstructors computed with `RecCalibrator` or `ImShSynimGenerator` (`mmse: true`) change: recompute them, and multiply `noise_cov` by (500/(2 pi))^2, about 6333, to keep about the same reconstructor (#952)
 
 ## [1.2.0] - 2026-12-21
 

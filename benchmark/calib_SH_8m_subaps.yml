@@ -1,0 +1,21 @@
+# SH_8m calibration, step 1: valid subapertures, from the pupil without turbulence.
+# Output: subapdata/SH_8m. From the benchmark folder:
+#   specula params_SH_8m.yml calib_SH_8m_subaps.yml --overrides "{main.root_dir: ROOT_DIR}"
+
+remove: ['seeing', 'wind_speed', 'wind_direction', 'atmo', 'detector', 'slopec', 'rec', 'control', 'dm', 'psf']
+
+main_override:
+  total_time:        0.001
+
+prop_override:
+  inputs:
+    common_layer_list: ['pupilstop']
+
+subap_calibrator:
+  class:             'ShSubapCalibrator'
+  subap_on_diameter: 40
+  energy_th:         0.5                    # minimum flux relative to a fully lit subaperture
+  output_tag:        'SH_8m'
+  overwrite:         true
+  inputs:
+    in_i: 'sh.out_i'
