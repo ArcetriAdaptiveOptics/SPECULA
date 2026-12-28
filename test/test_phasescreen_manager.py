@@ -39,6 +39,9 @@ class TestPhasescreenManager(unittest.TestCase):
             calc.assert_not_called()
             np.testing.assert_array_equal(second, expected)
 
+            # Memory-mapped file: Windows cannot delete it while the array exists
+            del second
+
 
 if __name__ == '__main__':
     unittest.main()
