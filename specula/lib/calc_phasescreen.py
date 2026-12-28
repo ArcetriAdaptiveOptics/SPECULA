@@ -74,7 +74,7 @@ def calc_phasescreen(L0, dimension, pixel_pitch, xp, precision, seed=0):
     # Row half_dim-1 is its own mirror: draw one half, the other half is C(-k) = conj(C(k))
     row = re_gauss[0, 1:half_dim] + iu * im_gauss[0, 1:half_dim]
     phasescreen[half_dim-1, 0:half_dim-1] = row
-    phasescreen[half_dim-1, half_dim:2 * half_dim - 1] = xp.conj(row[::-1])
+    phasescreen[half_dim-1, half_dim:2 * half_dim - 1] = xp.conj(xp.flip(row))
     phasescreen[2*half_dim-1, :] = 0
     phasescreen[:, 2*half_dim-1] = 0
 
