@@ -13,6 +13,11 @@ class RecCalibrator(BaseProcessingObj):
     """
     Reconstruction matrix calibrator processing object.
     Analyzes an interaction matrix (Intmat) to compute a reconstruction matrix (Rec).
+
+    With mmse=True, noise_cov is the noise covariance in slopes squared: a scalar, one
+    variance per slope, or the full matrix. The turbulence prior is in nm^2: up to
+    SPECULA 1.2.0 it was in rad^2, so a noise_cov tuned with those versions must be
+    multiplied by (500 / (2 pi))^2, about 6333, to keep the same regularization.
     """
     
     def __init__(self,

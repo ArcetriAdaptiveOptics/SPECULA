@@ -211,16 +211,22 @@ class Intmat(Matrix):
         500 nm), Cn the noise covariance *c_noise*, in the units of the
         slopes squared: a scalar, one variance per slope (list or 1D array),
         or the full matrix.
+
+        Cphi is computed on an FFT grid of oversampling * diameter, with an
+        oversampling between 2 and 8. The grid covers at least 1.25 L0 only up
+        to L0 / diameter = 6.4: beyond it the oversampling stays at 8 to limit
+        the memory, and the tip-tilt variance is underestimated (on 8 m, -3%
+        with L0 = 100 m and -12% with L0 = 200 m).
         """
         if nmodes is not None:
             intmat = self.modes[:nmodes]
         else:
             intmat = self.intmat
         # Turbulence covariance: compute_ifs_covmat() gives rad^2 at 500 nm,
-        # the modes are in nm. The FFT grid must cover at least 1.25 L0, or it
-        # misses low frequencies (tip-tilt variance -15% with a grid of 0.64 L0,
-        # below 2% error from 1.25 L0). At most 8, to limit the memory (L0 may
-        # be infinite): the memory grows as oversampling**2.
+        # the modes are in nm. A grid smaller than 1.25 L0 misses low frequencies
+        # (tip-tilt variance -15% on 8 m with L0 = 25 m and oversampling 2, below
+        # 2% error from 1.25 L0). At most 8 (L0 may be infinite): the memory
+        # grows as oversampling**2.
         oversampling = int(np.clip(np.ceil(1.25 * L0 / diameter), 2, 8))
         c_atm = compute_ifs_covmat(
             modal_base.mask_inf_func, diameter, modal_base.influence_function, r0, L0,

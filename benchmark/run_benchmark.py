@@ -51,21 +51,24 @@ CASES = {
     'PYR_39m':  (0.002, 0.87),
     'GLAO_39m': (0.002, 0.10),
 }
-# Calibration steps of each case, in order: (script or parameter file, last file that it writes)
+# Calibration steps of each case, in order: (script or parameter file, files that it writes and
+# that the loop or a later step reads)
+DM_8M = ('make_dm.py 8m', ['pupilstop/8m.fits', 'ifunc/8m_zonal.fits', 'm2c/8m_kl.fits'])
+DM_39M = ('make_dm.py 39m', ['pupilstop/39m.fits', 'ifunc/39m_zonal.fits', 'm2c/39m_kl.fits'])
 CALIB = {
-    'SH_8m':    [('make_dm.py 8m',              'm2c/8m_kl.fits'),
-                 ('calib_SH_8m_subaps.yml',     'subapdata/SH_8m.fits'),
-                 ('calib_SH_8m_rec.yml',        'rec/SH_8m.fits')],
-    'PYR_8m':   [('make_dm.py 8m',              'm2c/8m_kl.fits'),
-                 ('calib_PYR_8m_pupils.yml',    'pupils/PYR_8m.fits'),
-                 ('calib_PYR_8m_rec.yml',       'rec/PYR_8m.fits')],
-    'PYR_39m':  [('make_dm.py 39m',             'm2c/39m_kl.fits'),
-                 ('calib_PYR_39m_pupils.yml',   'pupils/PYR_39m.fits'),
-                 ('calib_PYR_39m_rec.yml',      'rec/PYR_39m.fits')],
-    'GLAO_39m': [('make_dm.py 39m',             'm2c/39m_kl.fits'),
-                 ('calib_GLAO_39m_subaps.yml',  'subapdata/GLAO_39m.fits'),
-                 ('calib_GLAO_39m_im.yml',      'im/GLAO_39m.fits'),
-                 ('make_GLAO_39m_rec.py',       'rec/GLAO_39m_identity.fits')],
+    'SH_8m':    [DM_8M,
+                 ('calib_SH_8m_subaps.yml',     ['subapdata/SH_8m.fits']),
+                 ('calib_SH_8m_rec.yml',        ['rec/SH_8m.fits'])],
+    'PYR_8m':   [DM_8M,
+                 ('calib_PYR_8m_pupils.yml',    ['pupils/PYR_8m.fits']),
+                 ('calib_PYR_8m_rec.yml',       ['rec/PYR_8m.fits'])],
+    'PYR_39m':  [DM_39M,
+                 ('calib_PYR_39m_pupils.yml',   ['pupils/PYR_39m.fits']),
+                 ('calib_PYR_39m_rec.yml',      ['rec/PYR_39m.fits'])],
+    'GLAO_39m': [DM_39M,
+                 ('calib_GLAO_39m_subaps.yml',  ['subapdata/GLAO_39m.fits']),
+                 ('calib_GLAO_39m_im.yml',      ['im/GLAO_39m.fits']),
+                 ('make_GLAO_39m_rec.py',       ['rec/GLAO_39m.fits', 'rec/GLAO_39m_identity.fits'])],
 }
 # ------------------------------------------------------------------------
 
@@ -137,18 +140,18 @@ memory_before = gpu_memory()
 if memory_before > 0.5:
     sys.exit(f'GPU {args.gpu} is not idle ({memory_before:.1f} GiB used)')
 
-written = set()              # calibration files written by this run (the DMs are shared)
+done = set()                 # calibration steps run by this script (the DMs are shared)
 rows = []
 for case in cases:
     params = f'params_{case}.yml'
 
-    # Calibration: a step runs if its file is missing, or if a previous step has changed
+    # Calibration: a step runs if one of its files is missing, or if a previous step has changed
     redo = args.recalibrate
-    for step, output in CALIB[case]:
-        if output in written:
+    for step, outputs in CALIB[case]:
+        if step in done:
             redo = True
             continue
-        if not redo and (ROOT_DIR / output).exists():
+        if not redo and all((ROOT_DIR / f).exists() for f in outputs):
             continue
         redo = True
         name, *options = step.split()
@@ -160,7 +163,7 @@ for case in cases:
         t0 = time.perf_counter()
         run(cmd, OUT_DIR / f'{DATE}_{case}_{Path(name).stem}.log')
         print(f'    {time.perf_counter() - t0:.0f} s')
-        written.add(output)
+        done.add(step)
 
     # Loop
     time_step, min_sr = CASES[case]
