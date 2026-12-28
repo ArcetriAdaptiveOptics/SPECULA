@@ -1,0 +1,57 @@
+# GLAO_39m calibration, step 2: push-pull interaction matrices of the 6 LGS (no
+# turbulence, no noise). Outputs: im/GLAO_39m (stacked) and im/GLAO_39m_lgs<n>.
+# The stacked matrix is complete only at the end of the run, so the reconstructor is
+# computed after it by make_GLAO_39m_rec.py. From the benchmark folder:
+#   specula params_GLAO_39m.yml calib_GLAO_39m_im.yml --overrides "{main.root_dir: ROOT_DIR}"
+
+remove: ['seeing', 'wind_speed', 'wind_direction', 'atmo', 'rec', 'control', 'psf']
+
+main_override:
+  total_time:        4.000                  # 1000 modes * 2 (push, pull) * 0.002 s
+
+pushpull:
+  class:             'PushPullGenerator'
+  nmodes:            1000
+  amp:               50.0                   # [nm]
+  constant_amp:      true
+  outputs: ['output']
+
+dm_override:
+  sign:              1
+  inputs:
+    in_command: 'pushpull.output'
+
+prop_override:
+  inputs:
+    atmo_layer_list:   []
+    common_layer_list: ['pupilstop', 'dm.out_layer']
+
+detector_lgs1_override: &NO_NOISE
+  photon_noise:      false
+  readout_noise:     false
+detector_lgs2_override: { <<: *NO_NOISE }
+detector_lgs3_override: { <<: *NO_NOISE }
+detector_lgs4_override: { <<: *NO_NOISE }
+detector_lgs5_override: { <<: *NO_NOISE }
+detector_lgs6_override: { <<: *NO_NOISE }
+
+slopec_lgs1_override: &NO_THR
+  thr_value:         -1
+slopec_lgs2_override: { <<: *NO_THR }
+slopec_lgs3_override: { <<: *NO_THR }
+slopec_lgs4_override: { <<: *NO_THR }
+slopec_lgs5_override: { <<: *NO_THR }
+slopec_lgs6_override: { <<: *NO_THR }
+
+im_calibrator:
+  class:             'MultiImCalibrator'
+  nmodes:            1000
+  n_inputs:          6
+  im_tag:            ['GLAO_39m_lgs1', 'GLAO_39m_lgs2', 'GLAO_39m_lgs3',
+                      'GLAO_39m_lgs4', 'GLAO_39m_lgs5', 'GLAO_39m_lgs6']
+  full_im_tag:       'GLAO_39m'
+  overwrite:         true
+  inputs:
+    in_slopes_list:   ['slopec_lgs1.out_slopes', 'slopec_lgs2.out_slopes', 'slopec_lgs3.out_slopes',
+                       'slopec_lgs4.out_slopes', 'slopec_lgs5.out_slopes', 'slopec_lgs6.out_slopes']
+    in_commands_list: ['pushpull.output']

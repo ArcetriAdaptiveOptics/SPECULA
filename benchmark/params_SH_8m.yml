@@ -1,0 +1,130 @@
+# Benchmark case SH_8m: SCAO on 8 m with a 40x40 Shack-Hartmann, 700 modes at 1 kHz.
+# Calibration, in this order: make_dm.py, calib_SH_8m_subaps.yml, calib_SH_8m_rec.yml.
+# root_dir is the ROOT_DIR of make_dm.py: set it with --overrides (see calib_SH_8m_subaps.yml).
+
+main:
+  class:             'SimulParams'
+  root_dir:          './calib_benchmark'
+  pixel_pupil:       160                    # 4 px per subaperture
+  pixel_pitch:       0.05                   # [m]
+  total_time:        1.000                  # [s]
+  time_step:         0.001                  # [s]
+  zenithAngleInDeg:  30.0
+  display_server:    false
+
+seeing:
+  class:             'WaveGenerator'
+  constant:          0.8                    # ["] at zenith, 500 nm
+  outputs: ['output']
+
+wind_speed:
+  class:             'WaveGenerator'
+  constant:          [6.6, 5.9, 5.1, 4.5, 5.1, 8.3, 16.3, 30.2, 34.3, 17.5]   # [m/s]
+  outputs: ['output']
+
+wind_direction:
+  class:             'WaveGenerator'
+  constant:          [0, 0, 0, 0, 0, 90, -90, -90, 90, 0]                     # [deg]
+  outputs: ['output']
+
+source_ngs:
+  class:             'Source'
+  polar_coordinates: [0.0, 0.0]             # [arcsec, deg]
+  magnitude:         10
+  wavelengthInNm:    750
+
+pupilstop:
+  class:             'Pupilstop'
+  tag:               '8m'                   # from make_dm.py
+
+atmo:
+  class:             'AtmoEvolution'
+  simul_params_ref:  'main'
+  L0:                25                     # [m]
+  heights:           [30, 140, 281, 562, 1125, 2250, 4500, 7750, 11000, 14000]          # [m]
+  Cn2:               [0.59, 0.02, 0.04, 0.06, 0.01, 0.05, 0.09, 0.04, 0.05, 0.05]
+  fov:               0.0
+  seed:              1
+  inputs:
+    seeing: 'seeing.output'
+    wind_speed: 'wind_speed.output'
+    wind_direction: 'wind_direction.output'
+  outputs: ['layer_list']
+
+prop:
+  class:             'AtmoPropagation'
+  simul_params_ref:  'main'
+  source_dict_ref:   ['source_ngs']
+  inputs:
+    atmo_layer_list:   ['atmo.layer_list']
+    common_layer_list: ['pupilstop', 'dm.out_layer:-1']
+  outputs: ['out_source_ngs_ef']
+
+sh:
+  class:             'SH'
+  subap_on_diameter: 40
+  subap_wanted_fov:  2.4                    # [arcsec]
+  sensor_pxscale:    0.4                    # [arcsec/px]
+  subap_npx:         6
+  wavelengthInNm:    750
+  inputs:
+    in_ef: 'prop.out_source_ngs_ef'
+  outputs: ['out_i']
+
+detector:
+  class:             'CCD'
+  simul_params_ref:  'main'
+  size:              [240, 240]
+  dt:                0.001                  # [s]
+  bandw:             300                    # [nm]
+  photon_noise:      true
+  readout_noise:     true
+  readout_level:     0.5                    # [e-/px/frame]
+  quantum_eff:       0.3                    # including the transmission
+  inputs:
+    in_i: 'sh.out_i'
+  outputs: ['out_pixels']
+
+slopec:
+  class:             'ShSlopec'
+  subapdata_object:  'SH_8m'                # from calib_SH_8m_subaps.yml
+  inputs:
+    in_pixels: 'detector.out_pixels'
+  outputs: ['out_slopes']
+
+rec:
+  class:             'Modalrec'
+  recmat_object:     'SH_8m'                # from calib_SH_8m_rec.yml
+  inputs:
+    in_slopes: 'slopec.out_slopes'
+  outputs: ['out_modes']
+
+control:
+  class:             'Integrator'
+  delay:             2                      # [steps], in addition to the 1-step lag of dm.out_layer:-1
+  int_gain:          [0.4]
+  n_modes:           [700]
+  inputs:
+    delta_comm: 'rec.out_modes'
+  outputs: ['out_comm']
+
+dm:
+  class:             'DM'
+  simul_params_ref:  'main'
+  ifunc_object:      '8m_zonal'             # from make_dm.py
+  m2c_object:        '8m_kl'
+  nmodes:            700
+  height:            0                      # [m]
+  inputs:
+    in_command: 'control.out_comm'
+  outputs: ['out_layer']
+
+psf:
+  class:             'PSF'
+  simul_params_ref:  'main'
+  wavelengthInNm:    2200
+  nd:                4
+  start_time:        0.2                    # [s] after the loop has converged
+  inputs:
+    in_ef: 'prop.out_source_ngs_ef'
+  outputs: ['out_psf', 'out_sr']

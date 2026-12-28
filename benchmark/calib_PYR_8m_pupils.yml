@@ -1,0 +1,25 @@
+# PYR_8m calibration, step 1: position of the four pupils on the detector, without
+# turbulence and with a large modulation, to light them uniformly.
+# Output: pupils/PYR_8m. From the benchmark folder:
+#   specula params_PYR_8m.yml calib_PYR_8m_pupils.yml --overrides "{main.root_dir: ROOT_DIR}"
+
+remove: ['seeing', 'wind_speed', 'wind_direction', 'atmo', 'detector', 'slopec', 'rec', 'control', 'dm', 'psf']
+
+main_override:
+  total_time:        0.001
+
+prop_override:
+  inputs:
+    common_layer_list: ['pupilstop']
+
+pyramid_override:
+  mod_amp:           10.0                   # [lambda/D]
+
+pupdata_calibrator:
+  class:             'PyrPupdataCalibrator'
+  thr1:              0.1
+  thr2:              0.25
+  output_tag:        'PYR_8m'
+  overwrite:         true
+  inputs:
+    in_i: 'pyramid.out_i'

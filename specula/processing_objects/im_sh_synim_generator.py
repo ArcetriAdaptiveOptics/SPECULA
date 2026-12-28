@@ -53,7 +53,10 @@ class ImShSynimGenerator(BaseProcessingObj):
     L0 : float [m]
         Outer scale for MMSE [m] (default: 25.0)
     noise_cov : float, ndarray, list, or None [1]
-        Noise covariance for MMSE (required if mmse=True)
+        Noise covariance for MMSE, in slopes squared (required if mmse=True): a scalar,
+        one variance per slope, or the full matrix. The turbulence prior is in nm^2: up to
+        SPECULA 1.2.0 it was in rad^2, so a noise_cov tuned with those versions must be
+        multiplied by (500 / (2 pi))^2, about 6333, to keep the same regularization
     target_device_idx : int or None [1]
         GPU device index
     precision : int or None [1]

@@ -110,7 +110,7 @@ class MultiImCalibrator(BaseProcessingObj):
 
     @classmethod
     def output_names(cls):
-        return {'out_intmat_list': OutputDesc(Intmat, 'List of per-WFS/sensor interaction matrices'),
+        return {'out_intmat_list': OutputDesc(list, 'List of per-WFS/sensor interaction matrices'),
                 'out_intmat_full': OutputDesc(Intmat, 'Full stacked interaction matrix from all sensors')}
 
     def trigger_code(self):

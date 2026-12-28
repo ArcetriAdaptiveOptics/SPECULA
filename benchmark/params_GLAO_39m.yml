@@ -1,0 +1,180 @@
+# Benchmark case GLAO_39m: 6 LGS, 68x68 Shack-Hartmann WFSs and one DM on 39 m,
+# 1000 modes at 500 Hz, MMSE reconstructor with pseudo open loop control (POLC).
+# It has the WFS load of a tomographic system, without the tomography: the reconstructor
+# averages the 6 LGS, so the SR is low. It only shows that the loop closes, and its cost.
+# The tip-tilt is measured by the LGS: here the beams only propagate downwards.
+# Calibration, in this order: make_dm.py (39m), calib_GLAO_39m_subaps.yml,
+# calib_GLAO_39m_im.yml, make_GLAO_39m_rec.py.
+# root_dir is the ROOT_DIR of make_dm.py: set it with --overrides (see calib_GLAO_39m_subaps.yml).
+
+main:
+  class:             'SimulParams'
+  root_dir:          './calib_benchmark'
+  pixel_pupil:       400
+  pixel_pitch:       0.0975                 # [m]
+  total_time:        1.000                  # [s]
+  time_step:         0.002                  # [s]
+  zenithAngleInDeg:  30.0
+  display_server:    false
+
+seeing:
+  class:             'WaveGenerator'
+  constant:          0.65                   # ["] at zenith, 500 nm
+  outputs: ['output']
+
+wind_speed:
+  class:             'WaveGenerator'
+  constant:          [8.0, 8.0, 8.0]        # [m/s]
+  outputs: ['output']
+
+wind_direction:
+  class:             'WaveGenerator'
+  constant:          [-20.0, -175.0, 30.0]  # [deg]
+  outputs: ['output']
+
+source_on_axis:
+  class:             'Source'
+  polar_coordinates: [0.0, 0.0]             # [arcsec, deg]
+  magnitude:         8
+  wavelengthInNm:    750
+
+source_lgs1: &LGS_SOURCE
+  class:             'Source'
+  polar_coordinates: [45.0, 30.0]           # [arcsec, deg]
+  height:            90000                  # [m]
+  magnitude:         5.0
+  wavelengthInNm:    589
+
+source_lgs2: { <<: *LGS_SOURCE, polar_coordinates: [45.0, 90.0] }
+source_lgs3: { <<: *LGS_SOURCE, polar_coordinates: [45.0, 150.0] }
+source_lgs4: { <<: *LGS_SOURCE, polar_coordinates: [45.0, 210.0] }
+source_lgs5: { <<: *LGS_SOURCE, polar_coordinates: [45.0, 270.0] }
+source_lgs6: { <<: *LGS_SOURCE, polar_coordinates: [45.0, 330.0] }
+
+pupilstop:
+  class:             'Pupilstop'
+  tag:               '39m'                  # from make_dm.py
+
+atmo:
+  class:             'AtmoEvolution'
+  simul_params_ref:  'main'
+  L0:                25                     # [m]
+  heights:           [528.0, 9015.0, 16824.0]    # [m]
+  Cn2:               [0.7954, 0.154, 0.0506]
+  fov:               100.0                  # [arcsec] LGS at 45 arcsec from the axis
+  seed:              1
+  inputs:
+    seeing: 'seeing.output'
+    wind_speed: 'wind_speed.output'
+    wind_direction: 'wind_direction.output'
+  outputs: ['layer_list']
+
+prop:
+  class:             'AtmoPropagation'
+  simul_params_ref:  'main'
+  source_dict_ref:   ['source_on_axis', 'source_lgs1', 'source_lgs2', 'source_lgs3',
+                      'source_lgs4', 'source_lgs5', 'source_lgs6']
+  inputs:
+    atmo_layer_list:   ['atmo.layer_list']
+    common_layer_list: ['pupilstop', 'dm.out_layer:-1']
+  outputs: ['out_source_on_axis_ef', 'out_source_lgs1_ef', 'out_source_lgs2_ef', 'out_source_lgs3_ef',
+            'out_source_lgs4_ef', 'out_source_lgs5_ef', 'out_source_lgs6_ef']
+
+launcher:
+  class:             'LaserLaunchTelescope'
+  spot_size:         1.8                    # [arcsec]
+
+sh_lgs1: &LGS_SH
+  class:             'SH'
+  subap_on_diameter: 68
+  subap_wanted_fov:  16.1                   # [arcsec]
+  sensor_pxscale:    1.15                   # [arcsec/px]
+  subap_npx:         14
+  wavelengthInNm:    589
+  laser_launch_tel_ref: 'launcher'
+  inputs:
+    in_ef: 'prop.out_source_lgs1_ef'
+  outputs: ['out_i']
+
+sh_lgs2: { <<: *LGS_SH, inputs: {in_ef: 'prop.out_source_lgs2_ef'} }
+sh_lgs3: { <<: *LGS_SH, inputs: {in_ef: 'prop.out_source_lgs3_ef'} }
+sh_lgs4: { <<: *LGS_SH, inputs: {in_ef: 'prop.out_source_lgs4_ef'} }
+sh_lgs5: { <<: *LGS_SH, inputs: {in_ef: 'prop.out_source_lgs5_ef'} }
+sh_lgs6: { <<: *LGS_SH, inputs: {in_ef: 'prop.out_source_lgs6_ef'} }
+
+detector_lgs1: &LGS_DETECTOR
+  class:             'CCD'
+  simul_params_ref:  'main'
+  size:              [952, 952]
+  dt:                0.002                  # [s]
+  bandw:             20                     # [nm]
+  photon_noise:      true
+  readout_noise:     true
+  readout_level:     2.7                    # [e-/px/frame]
+  quantum_eff:       0.2                    # including the transmission
+  inputs:
+    in_i: 'sh_lgs1.out_i'
+  outputs: ['out_pixels']
+
+detector_lgs2: { <<: *LGS_DETECTOR, inputs: {in_i: 'sh_lgs2.out_i'} }
+detector_lgs3: { <<: *LGS_DETECTOR, inputs: {in_i: 'sh_lgs3.out_i'} }
+detector_lgs4: { <<: *LGS_DETECTOR, inputs: {in_i: 'sh_lgs4.out_i'} }
+detector_lgs5: { <<: *LGS_DETECTOR, inputs: {in_i: 'sh_lgs5.out_i'} }
+detector_lgs6: { <<: *LGS_DETECTOR, inputs: {in_i: 'sh_lgs6.out_i'} }
+
+slopec_lgs1: &LGS_SLOPEC
+  class:             'ShSlopec'
+  thr_value:         10                     # [e-]
+  subapdata_object:  'GLAO_39m'             # the same for all, from calib_GLAO_39m_subaps.yml
+  inputs:
+    in_pixels: 'detector_lgs1.out_pixels'
+  outputs: ['out_slopes']
+
+slopec_lgs2: { <<: *LGS_SLOPEC, inputs: {in_pixels: 'detector_lgs2.out_pixels'} }
+slopec_lgs3: { <<: *LGS_SLOPEC, inputs: {in_pixels: 'detector_lgs3.out_pixels'} }
+slopec_lgs4: { <<: *LGS_SLOPEC, inputs: {in_pixels: 'detector_lgs4.out_pixels'} }
+slopec_lgs5: { <<: *LGS_SLOPEC, inputs: {in_pixels: 'detector_lgs5.out_pixels'} }
+slopec_lgs6: { <<: *LGS_SLOPEC, inputs: {in_pixels: 'detector_lgs6.out_pixels'} }
+
+# Pseudo open loop slopes, reconstruction and difference from the last command:
+# out_modes = P R s - (I - P R D) c, with P = identity (one DM, no tomography)
+rec:
+  class:             'ModalrecImplicitPolc'
+  recmat_object:     'GLAO_39m'             # R, from make_GLAO_39m_rec.py
+  projmat_object:    'GLAO_39m_identity'    # P, from make_GLAO_39m_rec.py
+  intmat_object:     'GLAO_39m'             # D, from calib_GLAO_39m_im.yml
+  inputs:
+    in_slopes_list:  ['slopec_lgs1.out_slopes', 'slopec_lgs2.out_slopes', 'slopec_lgs3.out_slopes',
+                      'slopec_lgs4.out_slopes', 'slopec_lgs5.out_slopes', 'slopec_lgs6.out_slopes']
+    in_commands:     'control.out_comm_no_delay:-1'
+  outputs: ['out_modes']
+
+control:
+  class:             'Integrator'
+  delay:             1.75                   # [steps], in addition to the 1-step lag of dm.out_layer:-1
+  int_gain:          [0.3]
+  n_modes:           [1000]
+  inputs:
+    delta_comm: 'rec.out_modes'
+  outputs: ['out_comm', 'out_comm_no_delay']
+
+dm:
+  class:             'DM'
+  simul_params_ref:  'main'
+  ifunc_object:      '39m_zonal'            # from make_dm.py
+  m2c_object:        '39m_kl'
+  nmodes:            1000
+  height:            0                      # [m]
+  inputs:
+    in_command: 'control.out_comm'
+  outputs: ['out_layer']
+
+psf:
+  class:             'PSF'
+  simul_params_ref:  'main'
+  wavelengthInNm:    2200
+  nd:                3
+  start_time:        0.2                    # [s] after the loop has converged
+  inputs:
+    in_ef: 'prop.out_source_on_axis_ef'
+  outputs: ['out_psf', 'out_sr']

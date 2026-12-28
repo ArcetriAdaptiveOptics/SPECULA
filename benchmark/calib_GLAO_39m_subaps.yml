@@ -1,0 +1,25 @@
+# GLAO_39m calibration, step 1: valid subapertures, from the pupil without turbulence.
+# The 6 WFSs have the same geometry: one calibration, on the first.
+# Output: subapdata/GLAO_39m. From the benchmark folder:
+#   specula params_GLAO_39m.yml calib_GLAO_39m_subaps.yml --overrides "{main.root_dir: ROOT_DIR}"
+
+remove: ['seeing', 'wind_speed', 'wind_direction', 'atmo', 'rec', 'control', 'dm', 'psf',
+         'sh_lgs2', 'sh_lgs3', 'sh_lgs4', 'sh_lgs5', 'sh_lgs6',
+         'detector_lgs1', 'detector_lgs2', 'detector_lgs3', 'detector_lgs4', 'detector_lgs5', 'detector_lgs6',
+         'slopec_lgs1', 'slopec_lgs2', 'slopec_lgs3', 'slopec_lgs4', 'slopec_lgs5', 'slopec_lgs6']
+
+main_override:
+  total_time:        0.002
+
+prop_override:
+  inputs:
+    common_layer_list: ['pupilstop']
+
+subap_calibrator:
+  class:             'ShSubapCalibrator'
+  subap_on_diameter: 68
+  energy_th:         0.5                    # minimum flux relative to a fully lit subaperture
+  output_tag:        'GLAO_39m'
+  overwrite:         true
+  inputs:
+    in_i: 'sh_lgs1.out_i'
