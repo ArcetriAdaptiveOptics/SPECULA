@@ -50,6 +50,7 @@ import specula
 specula.init(-1, precision=1)   # CPU: classes are only imported, never built
 
 from specula.calib_manager import CalibManager
+from specula.lib.phasescreen_manager import phasescreen_filename
 from specula.lib.utils import import_class, get_type_hints, remove_suffix, resolve_type
 from specula.simul import Simul
 
@@ -96,21 +97,9 @@ def _atmo_evolution_files(key, pars, ctx):
         L0s = L0_list
 
     precision = pars.get('precision', ctx['precision'])
-    precision_str = 'single' if precision == 1 else 'double'
     data_dir = ctx['data_dir']
-    files = []
-    for seed, L0i in zip(seeds, L0s):
-        # The four names phasescreens_manager accepts, in its order
-        names = [
-            f'ps_seed{np.around(seed)}_dim{np.around(dimension)}_pixpit{pixel_pitch:.3f}_L0{float(L0i):.4f}_{precision_str}.fits',
-            f'ps_seed{np.around(seed)}_dim{np.around(dimension)}_pixpit{pixel_pitch:.3f}_L0{np.around(L0i):.4f}_{precision_str}.fits',
-            f'ps_seed{float(seed)}_dim{np.around(dimension)}_pixpit{pixel_pitch:.3f}_L0{float(L0i):.4f}_{precision_str}.fits',
-            f'ps_seed{float(seed)}_dim{np.around(dimension)}_pixpit{pixel_pitch:.3f}_L0{np.around(L0i):.4f}_{precision_str}.fits',
-        ]
-        paths = [os.path.join(data_dir, n) for n in names]
-        found = [p for p in paths if os.path.exists(p)]
-        files.append(found[0] if found else paths[0])
-    return files
+    return [os.path.join(data_dir, phasescreen_filename(seed, dimension, pixel_pitch, L0i, precision))
+            for seed, L0i in zip(seeds, L0s)]
 
 
 def _checkpoint_files(network_filename, ctx):

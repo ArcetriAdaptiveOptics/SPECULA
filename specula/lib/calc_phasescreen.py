@@ -70,10 +70,11 @@ def calc_phasescreen(L0, dimension, pixel_pitch, xp, precision, seed=0):
         + iu * im_gauss[1:half_dim + 1, 1:2 * half_dim + 1]
     phasescreen[0:half_dim-1, 0:2 * half_dim] = xp.rot90(re_gauss,2)[1:half_dim, 1:2 * half_dim + 1] \
         - iu * xp.rot90(im_gauss,2)[1:half_dim, 1:2 * half_dim + 1]
-    phasescreen[half_dim, 0:half_dim] = re_gauss[0, 1:half_dim+1] \
-        + iu * im_gauss[0, 1:half_dim+1]
-    phasescreen[half_dim, half_dim:2 * half_dim] = xp.flipud(re_gauss)[0, 0:half_dim] \
-        - iu * xp.flipud(im_gauss)[0, 0:half_dim]
+    # The null frequency is at [half_dim-1, half_dim-1] (left at zero: piston).
+    # Row half_dim-1 is its own mirror: draw one half, the other half is C(-k) = conj(C(k))
+    row = re_gauss[0, 1:half_dim] + iu * im_gauss[0, 1:half_dim]
+    phasescreen[half_dim-1, 0:half_dim-1] = row
+    phasescreen[half_dim-1, half_dim:2 * half_dim - 1] = xp.conj(xp.flip(row))
     phasescreen[2*half_dim-1, :] = 0
     phasescreen[:, 2*half_dim-1] = 0
 
