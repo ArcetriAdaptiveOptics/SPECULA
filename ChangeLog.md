@@ -15,11 +15,11 @@ Entries are short; the PR linked to each one has the details.
 
 ### Other
 
-- Fixed `calc_phasescreen` (FFT phase screens of `AtmoEvolution` and `AtmoRandomPhase`): the waves along axis 1 (the wind direction in `AtmoEvolution`) were missing and the power at the first frequency of axis 0 was halved, so low orders, mainly tilt, were too weak (#XXX)
+- Fixed `calc_phasescreen` (FFT phase screens of `AtmoEvolution` and `AtmoRandomPhase`): the waves along axis 1 (the wind direction in `AtmoEvolution`) were missing and the power at the first frequency of axis 0 was halved, so low orders, mainly tilt, were too weak (#953)
 
 ### Upgrade notes
 
-- FFT phase screens change for the same seed, and so do all results using them. They are saved with new file names (`..._v2.fits`) and computed again at the first run; the old `ps_seed*_single.fits` and `ps_seed*_double.fits` are no longer read and can be deleted (#XXX)
+- FFT phase screens change for the same seed, and so do all results using them. They are saved with new file names (`..._v2.fits`) and computed again at the first run; the old `ps_seed*_single.fits` and `ps_seed*_double.fits` are no longer read and can be deleted (#953)
 
 ## [1.2.0] - 2026-12-21
 
