@@ -24,6 +24,8 @@ class PupilstopController(BaseProcessingObj):
     every trigger from the initial mask applying the current geometry. The geometry
     is then already in the mask, so the output layer has no rotation, shift or
     magnification: otherwise the propagation would apply them a second time.
+    Each quantity must have one source only: an error is raised if an input is connected
+    and the pupilstop already has its own value for the same quantity.
     With no input connected the mask is not touched, and the output layer keeps the
     geometry of the pupilstop.
     """
@@ -117,6 +119,15 @@ class PupilstopController(BaseProcessingObj):
 
     def setup(self):
         super().setup()
+        # Do not silently replace a value of the pupilstop (stored in _in_layer) with an input
+        for input_name, attribute, is_set in (
+                ('in_rotation_deg', 'rotInDeg', self._in_layer.rotInDeg != 0),
+                ('in_shift_xy_px', 'shiftXYinPixel', np.any(cpuArray(self._in_layer.shiftXYinPixel) != 0)),
+                ('in_magnification', 'magnification', self._in_layer.magnification != 1)):
+            if self.local_inputs[input_name] is not None and is_set:
+                raise ValueError(f'{input_name} is connected, but the pupilstop already has its own'
+                                 f' {attribute}: set only one of the two')
+
         self.update_mask = any(
             self.local_inputs[k] is not None
             for k in ('in_rotation_deg', 'in_shift_xy_px', 'in_magnification')

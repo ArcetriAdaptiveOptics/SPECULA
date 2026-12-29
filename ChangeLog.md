@@ -16,7 +16,7 @@ Entries are short; the PR linked to each one has the details.
 ### Other
 
 - Fixed `Layer.magnification` in `AtmoPropagation`: it scales the whole layer, so also the off-axis position of the footprints and not only their size; values below 1 were silently replaced by 1 and are now used (#954)
-- Fixed `PupilstopController`: with an optional input connected, the rotation, shift and magnification of the pupilstop were applied twice, in the mask and in `AtmoPropagation`; now the output layer has no rotation, shift or magnification (#954)
+- Fixed `PupilstopController`: with an optional input connected, the rotation, shift and magnification of the pupilstop were applied twice, in the mask and in `AtmoPropagation`; now the output layer has no rotation, shift or magnification, and an error is raised if the same quantity is given by both the pupilstop and an input (#954)
 - Fixed `in_shift_xy_px` of `PupilstopController`: it now has the same convention as `shiftXYinPixel` of `Layer` (before, x and y were exchanged with opposite sign, and the shift was rotated with the mask) (#954)
 
 ### Upgrade notes
