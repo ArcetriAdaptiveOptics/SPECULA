@@ -1174,12 +1174,12 @@ class TestAtmoPropagation(unittest.TestCase):
         out_phases = sorted(float(xp.mean(ef.phaseInNm)) for ef in outputs)
         np.testing.assert_allclose(out_phases, phases, rtol=1e-5)
 
-    def _off_axis_ramp(self, target_device_idx, xp, magnification, source_height):
+    def _off_axis_ramp(self, target_device_idx, xp, magnification, source_height, dim_layer=200):
         """
         Propagate a linear phase ramp, seen off axis, through a layer larger than
         the footprint. Returns (output phase, expected phase) in nm.
         """
-        pixel_pupil, pixel_pitch, dim_layer = 40, 0.1, 200
+        pixel_pupil, pixel_pitch = 40, 0.1
         layer_height = 5000.0
         shift_x, shift_y = 3.0, -5.0
         slope_x, slope_y = 3.0, 7.0     # nm per layer pixel
@@ -1234,6 +1234,12 @@ class TestAtmoPropagation(unittest.TestCase):
                 phase, expected = self._off_axis_ramp(target_device_idx, xp,
                                                       magnification, 90000.0)
                 np.testing.assert_allclose(phase, expected, rtol=0, atol=1e-2)
+
+    @cpu_and_gpu
+    def test_magnification_with_any_layer_size(self, target_device_idx, xp):
+        """A layer size without small divisors (used to fill the missing values) is accepted"""
+        phase, expected = self._off_axis_ramp(target_device_idx, xp, 0.95, float('inf'), dim_layer=199)
+        np.testing.assert_allclose(phase, expected, rtol=0, atol=1e-2)
 
     def _ground_layer_on_axis(self, target_device_idx, xp, magnification):
         """AtmoPropagation with a layer of the same size as the pupil, not yet set up"""

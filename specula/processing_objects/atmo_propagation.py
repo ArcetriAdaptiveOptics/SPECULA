@@ -678,7 +678,8 @@ class AtmoPropagation(BaseProcessingObj):
                         hint = ''
                         if magnification < 1:
                             hint = (f' The layer magnification is {magnification}: the footprint is 1/magnification'
-                                    f' times larger, so the layer must be larger too.')
+                                    f' times larger, so the layer must be larger too. For a pupilstop, use'
+                                    f' PupilstopController, which applies the magnification to the mask.')
                         raise ValueError(f'FATAL ERROR, the source [{source.polar_coordinates[0]},'
                                          f'{source.polar_coordinates[1]}] is not inside'
                                          f' the selected FoV for atmosphere layers generation.'
@@ -839,10 +840,9 @@ class AtmoPropagation(BaseProcessingObj):
 
         self._block_size = {}
         for layer in self.atmo_layer_list + self.common_layer_list:
-            for div in [5, 4, 3, 2]:
-                if layer.size[0] % div == 0:
-                    self._block_size[layer] = div
-                    break
+            # 5 if no divisor is found: local_mean_rebin() crops the last rows and columns
+            divisors = [div for div in [5, 4, 3, 2] if layer.size[0] % div == 0]
+            self._block_size[layer] = divisors[0] if divisors else 5
 
         self._atmo_layer_ids = {id(layer) for layer in self.atmo_layer_list}
         self.fresnel_full_grid = self.doFresnel

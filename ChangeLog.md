@@ -16,13 +16,13 @@ Entries are short; the PR linked to each one has the details.
 ### Other
 
 - Fixed `Layer.magnification` in `AtmoPropagation`: it scales the whole layer, so also the off-axis position of the footprints and not only their size; values below 1 were silently replaced by 1 and are now used (#954)
-- Fixed `PupilstopController`: with an optional input connected, the rotation, shift and magnification of the pupilstop were applied twice, in the mask and in `AtmoPropagation`; now the output layer has no rotation, shift or magnification, and an error is raised if the same quantity is given by both the pupilstop and an input (#954)
+- Fixed `PupilstopController`: with an optional input connected, the rotation, shift and magnification of the pupilstop were applied twice, in the mask and in `AtmoPropagation`. Now they are always applied to the mask and the output layer has none; an error is raised if the same quantity is given by both the pupilstop and an input. The shift input now works also in single precision with the propagation on another device (#954)
 - Fixed `in_shift_xy_px` of `PupilstopController`: it now has the same convention as `shiftXYinPixel` of `Layer` (before, x and y were exchanged with opposite sign, and the shift was rotated with the mask) (#954)
 
 ### Upgrade notes
 
-- Results change for off-axis sources with a layer `magnification` above 1, and for all sources with a value below 1; with a value below 1 the layer must be larger than the footprint, otherwise an error is raised (#954)
-- Results change if `PupilstopController` has `in_shift_xy_px` connected, or any optional input together with a pupilstop that has its own rotation, shift or magnification (#954)
+- Results change with a layer `magnification` above 1 if the footprint is not centred on the layer (off-axis source, `pupil_position`, chromatic shift), and always with a value below 1. With a value below 1 the layer must be larger than the footprint, otherwise an error is raised: for a pupilstop use `PupilstopController` (#954)
+- Results change if `PupilstopController` has `in_shift_xy_px` connected, or a pupilstop with its own rotation, shift or magnification (#954)
 
 ## [1.2.0] - 2026-12-21
 
