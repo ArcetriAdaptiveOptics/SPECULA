@@ -674,10 +674,15 @@ class AtmoPropagation(BaseProcessingObj):
                 elif diff_height > 0:
                     li = self.layer_interpolator(source, layer)
                     if li is None:
+                        magnification = self.magnification_list[layer]
+                        hint = ''
+                        if magnification < 1:
+                            hint = (f' The layer magnification is {magnification}: the footprint is 1/magnification'
+                                    f' times larger, so the layer must be larger too.')
                         raise ValueError(f'FATAL ERROR, the source [{source.polar_coordinates[0]},'
                                          f'{source.polar_coordinates[1]}] is not inside'
                                          f' the selected FoV for atmosphere layers generation.'
-                                         f' Layer height: {layer.height} m, size: {layer.size}.')
+                                         f' Layer height: {layer.height} m, size: {layer.size}.{hint}')
                     else:
                         self.interpolators[source][layer] = li
                         if self._fused_propagation():  # pragma: gpu
@@ -763,8 +768,12 @@ class AtmoPropagation(BaseProcessingObj):
             cone_coeff = abs(sh - abs(lh)) / sh
             pixel_pupmeta = npix * cone_coeff
 
+        # The magnification is a scale error of the whole layer: a point at distance x from
+        # the layer centre is found at x/M, so both footprint size and position are scaled
+        # (shiftXYinPixel is already in layer pixels).
         if self.magnification_list[layer] != 1.0:
             pixel_pupmeta /= self.magnification_list[layer]
+            pixel_position = pixel_position / self.magnification_list[layer]
 
         angle = -layer.rotInDeg % 360
         xx, yy = make_xy(npix, pixel_pupmeta/2., xp=self.xp)
@@ -820,7 +829,11 @@ class AtmoPropagation(BaseProcessingObj):
                     self.outputs['out_'+name+'_ef'].append(ef)
 
         self.shiftXY_cond = {layer: np.any(layer.shiftXYinPixel) for layer in self.atmo_layer_list + self.common_layer_list}
-        self.magnification_list = {layer: max(layer.magnification, 1.0) for layer in self.atmo_layer_list + self.common_layer_list}
+        self.magnification_list = {layer: layer.magnification for layer in self.atmo_layer_list + self.common_layer_list}
+        for layer, magnification in self.magnification_list.items():
+            if magnification <= 0:
+                raise ValueError(f'Layer magnification must be > 0, got {magnification}'
+                                 f' (layer height: {layer.height} m)')
         self._build_layer_heights()
         self._build_source_heights()
 

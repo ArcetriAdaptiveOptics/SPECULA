@@ -1,4 +1,4 @@
-from specula import cpuArray
+from specula import cpuArray, np
 from specula.base_processing_obj import BaseProcessingObj, InputDesc, OutputDesc
 from specula.base_value import BaseValue
 from specula.connections import InputValue
@@ -16,11 +16,16 @@ class PupilstopController(BaseProcessingObj):
 
     Optional BaseValue inputs can drive geometry updates:
       - in_rotation_deg: scalar rotation angle [deg]
-      - in_shift_xy_px: 2-element shift [x, y] in pixels
+      - in_shift_xy_px: 2-element shift [x, y] in pixels, with the same convention as
+        shiftXYinPixel of Layer and Pupilstop
       - in_magnification: scalar magnification factor (>0)
 
     If any of the optional inputs are connected, the amplitude mask is regenerated
-    every trigger from the initial mask applying the current geometry.
+    every trigger from the initial mask applying the current geometry. The geometry
+    is then already in the mask, so the output layer has no rotation, shift or
+    magnification: otherwise the propagation would apply them a second time.
+    With no input connected the mask is not touched, and the output layer keeps the
+    geometry of the pupilstop.
     """
 
     def __init__(self,
@@ -82,6 +87,11 @@ class PupilstopController(BaseProcessingObj):
 
         self.outputs['out_layer'] = self._out_layer
 
+        # Current geometry, applied to the mask if any optional input is connected
+        self.rot_in_deg = float(pupilstop.rotInDeg)
+        self.shift_xy_in_pixel = in_shift_xy
+        self.magnification = float(pupilstop.magnification)
+
         self.inputs['in_rotation_deg'] = InputValue(type=BaseValue, optional=True)
         self.inputs['in_shift_xy_px'] = InputValue(type=BaseValue, optional=True)
         self.inputs['in_magnification'] = InputValue(type=BaseValue, optional=True)
@@ -112,19 +122,39 @@ class PupilstopController(BaseProcessingObj):
             for k in ('in_rotation_deg', 'in_shift_xy_px', 'in_magnification')
         )
         if self.update_mask:
+            # The geometry goes into the mask: do not apply it again in the propagation
+            self._out_layer.rotInDeg = 0.0
+            self._out_layer.shiftXYinPixel = self.to_xp([0.0, 0.0], dtype=self.dtype)
+            self._out_layer.magnification = 1.0
+
+            row_shift, col_shift = self._interpolator_shift()
             self._ef_interpolator = EFInterpolator(
                 in_ef=self._in_layer,
                 out_shape=self._in_layer.size,
-                rotAnglePhInDeg=float(self._out_layer.rotInDeg),
-                xShiftPhInPixel=float(self._out_layer.shiftXYinPixel[0]),
-                yShiftPhInPixel=float(self._out_layer.shiftXYinPixel[1]),
-                magnification=float(self._out_layer.magnification),
+                rotAnglePhInDeg=self.rot_in_deg,
+                xShiftPhInPixel=row_shift,
+                yShiftPhInPixel=col_shift,
+                magnification=self.magnification,
                 mask_threshold=self.mask_threshold,
                 force_extrapolation=True,
                 use_out_ef_cache=False,
                 target_device_idx=self.target_device_idx,
                 precision=self.precision,
             )
+
+    def _interpolator_shift(self):
+        """
+        Shift to give to EFInterpolator to move the mask by shift_xy_in_pixel.
+
+        A point p of the mask must go to M (R p + shift), as in the propagation of a
+        Layer. EFInterpolator gives M R (p - d), where d is the shift of the sampling
+        grid as (row, column): so d = -R^-1 shift, with the axes in the order (y, x).
+        """
+        rot = np.radians(self.rot_in_deg)
+        shift_x, shift_y = self.shift_xy_in_pixel
+        d_x = -(np.cos(rot) * shift_x + np.sin(rot) * shift_y)
+        d_y = -(-np.sin(rot) * shift_x + np.cos(rot) * shift_y)
+        return float(d_y), float(d_x)
 
     def prepare_trigger(self, t):
         super().prepare_trigger(t)
@@ -133,7 +163,7 @@ class PupilstopController(BaseProcessingObj):
             arr = cpuArray(in_rot.value).ravel()
             if arr.size != 1:
                 raise ValueError(f"in_rotation_deg must be scalar, got size={arr.size}")
-            self._out_layer.rotInDeg = float(arr[0])
+            self.rot_in_deg = float(arr[0])
 
         in_shift = self.local_inputs['in_shift_xy_px']
         if in_shift is not None and in_shift.value is not None:
@@ -141,7 +171,7 @@ class PupilstopController(BaseProcessingObj):
             if arr.size != 2:
                 raise ValueError(f"in_shift_xy_px must contain exactly 2 values [x, y],"
                                  f" got size={arr.size}")
-            self._out_layer.shiftXYinPixel = arr.astype(float)
+            self.shift_xy_in_pixel = arr.astype(float)
 
         in_mag = self.local_inputs['in_magnification']
         if in_mag is not None and in_mag.value is not None:
@@ -151,17 +181,18 @@ class PupilstopController(BaseProcessingObj):
             value = float(arr[0])
             if value <= 0:
                 raise ValueError(f"in_magnification must be > 0, got {value}")
-            self._out_layer.magnification = value
+            self.magnification = value
 
 
     def trigger_code(self):
 
         if self.update_mask:
+            row_shift, col_shift = self._interpolator_shift()
             self._ef_interpolator.update_parameters(
-                xShiftPhInPixel=float(self._out_layer.shiftXYinPixel[0]),
-                yShiftPhInPixel=float(self._out_layer.shiftXYinPixel[1]),
-                rotAnglePhInDeg=float(self._out_layer.rotInDeg),
-                magnification=float(self._out_layer.magnification),
+                xShiftPhInPixel=row_shift,
+                yShiftPhInPixel=col_shift,
+                rotAnglePhInDeg=self.rot_in_deg,
+                magnification=self.magnification,
             )
             self._ef_interpolator.interpolate()
             mask = self._ef_interpolator.interpolated_ef().A
