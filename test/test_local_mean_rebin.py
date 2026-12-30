@@ -52,3 +52,20 @@ class TestLocalMeanRebin(unittest.TestCase):
         result = local_mean_rebin(arr, mask, xp, block_size=block_size)
         # Since mask is all False, global_mean is nan, so result should be all nan
         self.assertTrue(np.all(np.isnan(cpuArray(result))))
+
+    @cpu_and_gpu
+    def test_local_mean_rebin_size_not_multiple_of_block(self, target_device_idx, xp):
+        '''The last blocks are smaller: each one has the mean of its own pixels'''
+        arr = xp.arange(35, dtype=xp.float32).reshape(5, 7)
+        mask = xp.ones((5, 7), dtype=bool)
+        result = cpuArray(local_mean_rebin(arr, mask, xp, block_size=2))
+        np.testing.assert_allclose(result[:2, :2], 4.0)     # mean of 0, 1, 7, 8
+        np.testing.assert_allclose(result[4, :2], 28.5)     # last row: 28, 29
+        np.testing.assert_allclose(result[:2, 6], 9.5)      # last column: 6, 13
+        np.testing.assert_allclose(result[4, 6], 34.0)      # last pixel
+
+    @cpu_and_gpu
+    def test_local_mean_rebin_array_smaller_than_block(self, target_device_idx, xp):
+        arr = xp.arange(9, dtype=xp.float32).reshape(3, 3)
+        result = cpuArray(local_mean_rebin(arr, xp.ones((3, 3), dtype=bool), xp, block_size=5))
+        np.testing.assert_allclose(result, np.full((3, 3), 4.0))

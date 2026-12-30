@@ -1174,6 +1174,188 @@ class TestAtmoPropagation(unittest.TestCase):
         out_phases = sorted(float(xp.mean(ef.phaseInNm)) for ef in outputs)
         np.testing.assert_allclose(out_phases, phases, rtol=1e-5)
 
+    def _off_axis_ramp(self, target_device_idx, xp, magnification, source_height, dim_layer=200):
+        """
+        Propagate a linear phase ramp, seen off axis, through a layer larger than
+        the footprint. *dim_layer* is an int (square layer) or (dimx, dimy).
+        Returns (output phase, expected phase) in nm.
+        """
+        dimx, dimy = (dim_layer, dim_layer) if np.isscalar(dim_layer) else dim_layer
+        pixel_pupil, pixel_pitch = 40, 0.1
+        layer_height = 5000.0
+        shift_x, shift_y = 3.0, -5.0
+        slope_x, slope_y = 3.0, 7.0     # nm per layer pixel
+        r_arcsec, phi_deg = 200.0, 30.0
+
+        simul_params = SimulParams(pixel_pupil, pixel_pitch, zenithAngleInDeg=0.0)
+        layer = Layer(dimx=dimx, dimy=dimy, pixel_pitch=pixel_pitch,
+                      height=layer_height, shiftXYinPixel=(shift_x, shift_y),
+                      magnification=magnification, target_device_idx=target_device_idx)
+        # Pixel coordinates from the layer centre, arrays are [y, x]
+        x_layer = np.arange(dimx) - (dimx - 1) / 2
+        y_layer = np.arange(dimy) - (dimy - 1) / 2
+        layer.A = xp.ones((dimy, dimx))
+        layer.phaseInNm = xp.asarray(slope_x * x_layer[np.newaxis, :] + slope_y * y_layer[:, np.newaxis])
+        layer.generation_time = 0
+
+        source = Source(polar_coordinates=[r_arcsec, phi_deg], height=source_height,
+                        magnitude=8, wavelengthInNm=750, target_device_idx=target_device_idx)
+        prop = AtmoPropagation(simul_params, source_dict={'src': source},
+                               target_device_idx=target_device_idx)
+        prop.inputs['atmo_layer_list'].set([layer])
+        prop.inputs['common_layer_list'].set([])
+
+        loop = LoopControl()
+        loop.add(prop, idx=0)
+        loop.run(run_time=1, dt=1, t0=0)
+
+        # x_layer = (theta*h + c*x_p) / M - shift, all in pixels from the centre.
+        # c = 1 for an NGS (height = inf), (H - h) / H for a source at height H
+        theta_h = np.radians(r_arcsec / 3600) * layer_height / pixel_pitch
+        cone = 1 - layer_height / source_height
+        x_pupil = np.arange(pixel_pupil) - (pixel_pupil - 1) / 2
+        x = (theta_h * np.cos(np.radians(phi_deg)) + cone * x_pupil) / magnification - shift_x
+        y = (theta_h * np.sin(np.radians(phi_deg)) + cone * x_pupil) / magnification - shift_y
+        expected = slope_x * x[np.newaxis, :] + slope_y * y[:, np.newaxis]
+
+        return cpuArray(prop.outputs['out_src_ef'].phaseInNm), expected
+
+    @cpu_and_gpu
+    def test_magnification_off_axis_ngs(self, target_device_idx, xp):
+        """Magnification scales both the position and the size of an off-axis footprint"""
+        for magnification in (0.95, 1.0, 1.2):
+            with self.subTest(magnification=magnification):
+                phase, expected = self._off_axis_ramp(target_device_idx, xp,
+                                                      magnification, float('inf'))
+                np.testing.assert_allclose(phase, expected, rtol=0, atol=1e-2)
+
+    @cpu_and_gpu
+    def test_magnification_off_axis_lgs(self, target_device_idx, xp):
+        """As for the NGS, with the footprint also shrunk by the cone effect"""
+        for magnification in (0.95, 1.0, 1.2):
+            with self.subTest(magnification=magnification):
+                phase, expected = self._off_axis_ramp(target_device_idx, xp,
+                                                      magnification, 90000.0)
+                np.testing.assert_allclose(phase, expected, rtol=0, atol=1e-2)
+
+    @cpu_and_gpu
+    def test_magnification_with_any_layer_size(self, target_device_idx, xp):
+        """A layer size without small divisors (used to fill the missing values) is accepted"""
+        phase, expected = self._off_axis_ramp(target_device_idx, xp, 0.95, float('inf'), dim_layer=199)
+        np.testing.assert_allclose(phase, expected, rtol=0, atol=1e-2)
+
+    @cpu_and_gpu
+    def test_rectangular_layer_off_axis(self, target_device_idx, xp):
+        """
+        The centre and the field of view of a rectangular layer are right along each axis.
+        The source is at (42, 24) pixels: it is inside the short side only along y.
+        """
+        for dim_layer in [(200, 120), (161, 119)]:
+            for magnification in (0.95, 1.0, 1.2):
+                for source_height in (float('inf'), 90000.0):
+                    with self.subTest(dim_layer=dim_layer, magnification=magnification,
+                                      source_height=source_height):
+                        phase, expected = self._off_axis_ramp(target_device_idx, xp, magnification,
+                                                              source_height, dim_layer=dim_layer)
+                        np.testing.assert_allclose(phase, expected, rtol=0, atol=1e-2)
+
+    @cpu_and_gpu
+    def test_rectangular_layer_too_short(self, target_device_idx, xp):
+        """The same layer with the sides exchanged does not contain the footprint"""
+        with self.assertRaisesRegex(ValueError, 'not inside'):
+            self._off_axis_ramp(target_device_idx, xp, 1.0, float('inf'), dim_layer=(120, 200))
+
+    @cpu_and_gpu
+    def test_pupil_position_on_rectangular_layer(self, target_device_idx, xp):
+        """The pupil position is used also if the layer is larger than the pupil along one axis only"""
+        pixel_pupil, pixel_pitch = 40, 0.1
+        source = Source(polar_coordinates=[0.0, 0.0], magnitude=8, wavelengthInNm=750,
+                        target_device_idx=target_device_idx)
+        x_pupil = np.arange(pixel_pupil) - (pixel_pupil - 1) / 2
+        for dimx, dimy, position in [(100, 40, (2.0, 0.0)), (40, 100, (0.0, -2.0))]:
+            with self.subTest(dimx=dimx, dimy=dimy):
+                x = np.arange(dimx) - (dimx - 1) / 2
+                y = np.arange(dimy) - (dimy - 1) / 2
+                layer = Layer(dimx, dimy, pixel_pitch, 5000.0, target_device_idx=target_device_idx)
+                layer.A = xp.ones((dimy, dimx))
+                layer.phaseInNm = xp.asarray(3.0 * x[np.newaxis, :] + 7.0 * y[:, np.newaxis])
+                layer.generation_time = 0
+                prop = AtmoPropagation(SimulParams(pixel_pupil, pixel_pitch), source_dict={'src': source},
+                                       pupil_position=position, target_device_idx=target_device_idx)
+                prop.inputs['atmo_layer_list'].set([])
+                prop.inputs['common_layer_list'].set([layer])
+                loop = LoopControl()
+                loop.add(prop, idx=0)
+                loop.run(run_time=1, dt=1, t0=0)
+
+                expected = (3.0 * (x_pupil[np.newaxis, :] + position[0] / pixel_pitch)
+                            + 7.0 * (x_pupil[:, np.newaxis] + position[1] / pixel_pitch))
+                np.testing.assert_allclose(cpuArray(prop.outputs['out_src_ef'].phaseInNm), expected,
+                                           rtol=0, atol=1e-2)
+
+    @cpu_and_gpu
+    def test_magnified_masked_layer_of_any_shape(self, target_device_idx, xp):
+        """
+        No NaN and little contamination from outside the mask, also if the last blocks used to
+        fill the missing values are not complete. The phase is a tilt: the error at the edge of the
+        mask is a fraction of the phase difference across a block (5 pixels at most).
+        """
+        pixel_pupil, pixel_pitch, slope = 40, 0.1, 50.0       # slope in nm per pixel
+        source = Source(polar_coordinates=[0.0, 0.0], magnitude=8, wavelengthInNm=750,
+                        target_device_idx=target_device_idx)
+        for dimx, dimy in [(41, 40), (40, 41), (43, 43), (60, 47)]:
+            with self.subTest(dimx=dimx, dimy=dimy):
+                x, y = np.meshgrid(np.arange(dimx) - (dimx - 1) / 2, np.arange(dimy) - (dimy - 1) / 2)
+                mask = np.hypot(x, y) < min(dimx, dimy) / 2      # it touches the last rows
+                layer = Layer(dimx, dimy, pixel_pitch, 0.0, magnification=1.02,
+                              target_device_idx=target_device_idx)
+                layer.A = xp.asarray(mask.astype(float))
+                layer.phaseInNm = xp.asarray(slope * (x + y) * mask)
+                layer.generation_time = 0
+                prop = AtmoPropagation(SimulParams(pixel_pupil, pixel_pitch), source_dict={'src': source},
+                                       target_device_idx=target_device_idx)
+                prop.inputs['atmo_layer_list'].set([])
+                prop.inputs['common_layer_list'].set([layer])
+                loop = LoopControl()
+                loop.add(prop, idx=0)
+                loop.run(run_time=1, dt=1, t0=0)
+
+                output_ef = prop.outputs['out_src_ef']
+                amplitude, phase = cpuArray(output_ef.A), cpuArray(output_ef.phaseInNm)
+                self.assertTrue(np.isfinite(phase).all())
+                p = (np.arange(pixel_pupil) - (pixel_pupil - 1) / 2) / 1.02
+                error = phase - slope * (p[np.newaxis, :] + p[:, np.newaxis])
+                np.testing.assert_allclose(error[amplitude > 0.9999], 0.0, atol=1e-2)
+                self.assertLess(np.abs(amplitude * error).max(), 4 * slope)
+
+    def _ground_layer_on_axis(self, target_device_idx, xp, magnification):
+        """AtmoPropagation with a layer of the same size as the pupil, not yet set up"""
+        layer = Layer(dimx=20, dimy=20, pixel_pitch=0.1, height=0.0,
+                      magnification=magnification, target_device_idx=target_device_idx)
+        layer.A = xp.ones((20, 20))
+        source = Source(polar_coordinates=[0.0, 0.0], magnitude=8, wavelengthInNm=750,
+                        target_device_idx=target_device_idx)
+        prop = AtmoPropagation(SimulParams(20, 0.1), source_dict={'src': source},
+                               target_device_idx=target_device_idx)
+        prop.inputs['atmo_layer_list'].set([layer])
+        prop.inputs['common_layer_list'].set([])
+        return prop
+
+    @cpu_and_gpu
+    def test_non_positive_magnification_raises(self, target_device_idx, xp):
+        for magnification in (0.0, -1.0):
+            with self.subTest(magnification=magnification):
+                prop = self._ground_layer_on_axis(target_device_idx, xp, magnification)
+                with self.assertRaisesRegex(ValueError, 'magnification must be > 0'):
+                    prop.setup()
+
+    @cpu_and_gpu
+    def test_magnification_below_one_needs_a_larger_layer(self, target_device_idx, xp):
+        """With M < 1 the footprint is pixel_pupil / M, larger than a pupil-sized layer"""
+        prop = self._ground_layer_on_axis(target_device_idx, xp, 0.95)
+        with self.assertRaisesRegex(ValueError, 'magnification is 0.95'):
+            prop.setup()
+
 
 @unittest.skipIf(specula.cp is None, 'needs a GPU')
 class TestGeometricPropagationKernel(unittest.TestCase):

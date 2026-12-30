@@ -674,10 +674,16 @@ class AtmoPropagation(BaseProcessingObj):
                 elif diff_height > 0:
                     li = self.layer_interpolator(source, layer)
                     if li is None:
+                        magnification = self.magnification_list[layer]
+                        hint = ''
+                        if magnification < 1:
+                            hint = (f' The layer magnification is {magnification}: the footprint is 1/magnification'
+                                    f' times larger, so the layer must be larger too. For a pupilstop, use'
+                                    f' PupilstopController, which applies the magnification to the mask.')
                         raise ValueError(f'FATAL ERROR, the source [{source.polar_coordinates[0]},'
                                          f'{source.polar_coordinates[1]}] is not inside'
                                          f' the selected FoV for atmosphere layers generation.'
-                                         f' Layer height: {layer.height} m, size: {layer.size}.')
+                                         f' Layer height: {layer.height} m, size: {layer.size}.{hint}')
                     else:
                         self.interpolators[source][layer] = li
                         if self._fused_propagation():  # pragma: gpu
@@ -713,8 +719,10 @@ class AtmoPropagation(BaseProcessingObj):
     def layer_interpolator(self, source, layer, npix=None, warn=True):
         if npix is None:
             npix = self.pixel_pupil
-        pixel_layer = layer.size[0]
-        half_pixel_layer = np.array([(layer.size[0] - 1) / 2., (layer.size[1] - 1) / 2.])
+        # Positions and sizes are (x, y); layer.size is (rows, columns), i.e. (y, x)
+        n_rows, n_cols = layer.size
+        pixel_layer = max(n_rows, n_cols)
+        half_pixel_layer = np.array([(n_cols - 1) / 2., (n_rows - 1) / 2.])
         cos_sin_phi = np.array([np.cos(source.phi), np.sin(source.phi)])
         half_pixel_layer -= cpuArray(layer.shiftXYinPixel)
 
@@ -763,8 +771,12 @@ class AtmoPropagation(BaseProcessingObj):
             cone_coeff = abs(sh - abs(lh)) / sh
             pixel_pupmeta = npix * cone_coeff
 
+        # The magnification is a scale error of the whole layer: a point at distance x from
+        # the layer centre is found at x/M, so both footprint size and position are scaled
+        # (shiftXYinPixel is already in layer pixels).
         if self.magnification_list[layer] != 1.0:
             pixel_pupmeta /= self.magnification_list[layer]
+            pixel_position = pixel_position / self.magnification_list[layer]
 
         angle = -layer.rotInDeg % 360
         xx, yy = make_xy(npix, pixel_pupmeta/2., xp=self.xp)
@@ -774,8 +786,8 @@ class AtmoPropagation(BaseProcessingObj):
         # Check that the source falls within the usable FoV of the layer.
         # Use pixel_pupmeta (effective footprint after cone/magnification) rather than
         # pixel_pupil so the check is correct for LGS (cone effect) and magnified layers.
-        limit0 = (layer.size[0] - pixel_pupmeta) / 2
-        limit1 = (layer.size[1] - pixel_pupmeta) / 2
+        limit0 = (n_cols - pixel_pupmeta) / 2
+        limit1 = (n_rows - pixel_pupmeta) / 2
         isInside = abs(pixel_position[0]) <= limit0 and abs(pixel_position[1]) <= limit1
         if not isInside:
             if not warn:
@@ -820,16 +832,19 @@ class AtmoPropagation(BaseProcessingObj):
                     self.outputs['out_'+name+'_ef'].append(ef)
 
         self.shiftXY_cond = {layer: np.any(layer.shiftXYinPixel) for layer in self.atmo_layer_list + self.common_layer_list}
-        self.magnification_list = {layer: max(layer.magnification, 1.0) for layer in self.atmo_layer_list + self.common_layer_list}
+        self.magnification_list = {layer: layer.magnification for layer in self.atmo_layer_list + self.common_layer_list}
+        for layer, magnification in self.magnification_list.items():
+            if magnification <= 0:
+                raise ValueError(f'Layer magnification must be > 0, got {magnification}'
+                                 f' (layer height: {layer.height} m)')
         self._build_layer_heights()
         self._build_source_heights()
 
         self._block_size = {}
         for layer in self.atmo_layer_list + self.common_layer_list:
-            for div in [5, 4, 3, 2]:
-                if layer.size[0] % div == 0:
-                    self._block_size[layer] = div
-                    break
+            # 5 if no divisor is found: the last blocks of local_mean_rebin() are smaller
+            divisors = [div for div in [5, 4, 3, 2] if layer.size[0] % div == 0]
+            self._block_size[layer] = divisors[0] if divisors else 5
 
         self._atmo_layer_ids = {id(layer) for layer in self.atmo_layer_list}
         self.fresnel_full_grid = self.doFresnel

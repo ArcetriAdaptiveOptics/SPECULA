@@ -38,7 +38,10 @@ class Layer(ElectricField):
         rotInDeg : float [deg], optional
             The rotation of the layer in degrees (default: 0.0).
         magnification : float [1], optional
-            The magnification factor of the layer (default: 1.0).
+            The magnification factor of the whole layer (default: 1.0). With a value M,
+            a point p of the layer (from its centre) is seen at M * (R p + shift), where R is
+            the rotation: both the size and the off-axis position of a footprint are divided by M.
+            With M < 1 the footprint is larger: the layer must be large enough.
         target_device_idx : int [1], optional
             Device index for computation (default: None).
         precision : int [1], optional
