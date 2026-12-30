@@ -18,11 +18,14 @@ Entries are short; the PR linked to each one has the details.
 - Fixed `Layer.magnification` in `AtmoPropagation`: it scales the whole layer, so also the off-axis position of the footprints and not only their size; values below 1 were silently replaced by 1 and are now used (#954)
 - Fixed `PupilstopController`: with an optional input connected, the rotation, shift and magnification of the pupilstop were applied twice, in the mask and in `AtmoPropagation`. Now they are always applied to the mask and the output layer has none; an error is raised if the same quantity is given by both the pupilstop and an input. The shift input now works also in single precision with the propagation on another device (#954)
 - Fixed `in_shift_xy_px` of `PupilstopController`: it now has the same convention as `shiftXYinPixel` of `Layer` (before, x and y were exchanged with opposite sign, and the shift was rotated with the mask) (#954)
+- Fixed the rectangular layers in `AtmoPropagation`: the x and y sizes were exchanged in the position of the footprint and in the field of view check, and `pupil_position` was ignored if the layer was larger than the pupil along x only. The field of view check still does not consider the rotation and the shift of the layer (#954)
+- Magnified layers of any size are accepted in `AtmoPropagation`: a size without divisors from 2 to 5 gave an error, and the last rows and columns could be NaN (#954)
 
 ### Upgrade notes
 
 - Results change with a layer `magnification` above 1 if the footprint is not centred on the layer (off-axis source, `pupil_position`, chromatic shift), and always with a value below 1. With a value below 1 the layer must be larger than the footprint, otherwise an error is raised: for a pupilstop use `PupilstopController` (#954)
 - Results change if `PupilstopController` has `in_shift_xy_px` connected, or a pupilstop with its own rotation, shift or magnification (#954)
+- Results change with rectangular layers, except those only copied at their centre. A footprint that does not fit in the layer, also because of `pupil_position`, is now an error (#954)
 
 ## [1.2.0] - 2026-12-21
 

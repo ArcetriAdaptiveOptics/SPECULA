@@ -719,8 +719,10 @@ class AtmoPropagation(BaseProcessingObj):
     def layer_interpolator(self, source, layer, npix=None, warn=True):
         if npix is None:
             npix = self.pixel_pupil
-        pixel_layer = layer.size[0]
-        half_pixel_layer = np.array([(layer.size[0] - 1) / 2., (layer.size[1] - 1) / 2.])
+        # Positions and sizes are (x, y); layer.size is (rows, columns), i.e. (y, x)
+        n_rows, n_cols = layer.size
+        pixel_layer = max(n_rows, n_cols)
+        half_pixel_layer = np.array([(n_cols - 1) / 2., (n_rows - 1) / 2.])
         cos_sin_phi = np.array([np.cos(source.phi), np.sin(source.phi)])
         half_pixel_layer -= cpuArray(layer.shiftXYinPixel)
 
@@ -784,8 +786,8 @@ class AtmoPropagation(BaseProcessingObj):
         # Check that the source falls within the usable FoV of the layer.
         # Use pixel_pupmeta (effective footprint after cone/magnification) rather than
         # pixel_pupil so the check is correct for LGS (cone effect) and magnified layers.
-        limit0 = (layer.size[0] - pixel_pupmeta) / 2
-        limit1 = (layer.size[1] - pixel_pupmeta) / 2
+        limit0 = (n_cols - pixel_pupmeta) / 2
+        limit1 = (n_rows - pixel_pupmeta) / 2
         isInside = abs(pixel_position[0]) <= limit0 and abs(pixel_position[1]) <= limit1
         if not isInside:
             if not warn:
@@ -840,7 +842,7 @@ class AtmoPropagation(BaseProcessingObj):
 
         self._block_size = {}
         for layer in self.atmo_layer_list + self.common_layer_list:
-            # 5 if no divisor is found: local_mean_rebin() crops the last rows and columns
+            # 5 if no divisor is found: the last blocks of local_mean_rebin() are smaller
             divisors = [div for div in [5, 4, 3, 2] if layer.size[0] % div == 0]
             self._block_size[layer] = divisors[0] if divisors else 5
 
